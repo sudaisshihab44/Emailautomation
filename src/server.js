@@ -304,7 +304,7 @@ api.get('/campaigns/:id/review', (req, res) => {
   const who = c.status === 'draft' ? [`FROM contacts k WHERE ${ALLOWED} AND (?='' OR k.id IN (SELECT contact_id FROM contact_lists WHERE list=?))`, c.list, c.list]
     : [`FROM contacts k JOIN enrollments e ON e.contact_id=k.id WHERE ${ALLOWED} AND e.status='active' AND e.campaign_id=?`, c.id];
   const steps = all('SELECT * FROM steps WHERE campaign_id=? ORDER BY position', c.id), people = all('SELECT k.* ' + who[0] + ' ORDER BY k.id LIMIT 3', ...who.slice(1));
-  res.json({ ...c, count: get('SELECT COUNT(*) n ' + who[0], ...who.slice(1)).n, unchecked: get("SELECT COUNT(*) n " + who[0] + " AND k.verify=''", ...who.slice(1)).n, steps,
+  res.json({ ...c, odd: steps.map(engine.oddWords).filter(Boolean), count: get('SELECT COUNT(*) n ' + who[0], ...who.slice(1)).n, unchecked: get("SELECT COUNT(*) n " + who[0] + " AND k.verify=''", ...who.slice(1)).n, steps,
     samples: people.map(p => ({ to: p.email, emails: steps.map(s => ({ delay: s.delay_days, subject: render(s.subject, p), body: render(s.body, p) + engine.footer(p) })) })) });
 });
 api.post('/campaigns/:id/approve', (req, res) => { engine.approveCampaign(Number(req.params.id), number(req.body.version)); res.json({ ok: true }); });

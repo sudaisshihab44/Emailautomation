@@ -11,7 +11,8 @@ export function imapClient(m) {
   return c;
 }
 
-const STOP = /^\s*(stop|unsubscribe|remove me|opt[ -]?out)\b[\s.!]*$/i;
+// Only when the first line says nothing else, so "Please stop by tomorrow" stays a normal reply.
+const STOP = /^\s*(?:please,?\s+)?(?:stop(?:\s+(?:emailing|mailing|contacting|messaging)(?:\s+me)?|\s+(?:sending\s+)?(?:me\s+)?(?:these\s+|the\s+|your\s+|all\s+)?(?:e-?mails?|mails?|messages?))?|unsubscribe(?:\s+me)?|(?:remove|take) me(?:\s+(?:from|off)\s+(?:your|this|the)\s+(?:mailing\s+|e-?mail\s+)?list)?|opt(?:\s+me)?[ -]?out)(?:[\s,]+(?:please|now|thanks|thank you))*[\s.!]*$/i;
 
 /** Store one incoming email if it belongs to a customer. Returns what it was. */
 export async function ingest(m, raw) {

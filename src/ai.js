@@ -80,9 +80,12 @@ async function ask(system, content, schema) {
 const RULES = `Write plain text in simple, friendly language, as one person writing to another. Keep it short.
 Use only facts given under "About the business". Never invent prices, dates, discounts, stock, results or promises.
 Where a needed fact is missing, write [ADD: what is needed] so the owner can fill it in.
+This app cannot attach files. Never offer or promise attachments, spec sheets, photos, videos, samples or calls, unless they are listed under "About the business".
 Do not add a signature block with contact details, an unsubscribe line or an address; the app adds those.`;
 const spelling = () => inUSA() ? '\nWhen you write English, use American spelling and US date style.' : '';
-const about = () => `About the business:\nName: ${setting('business_name') || '(not given)'}\n${setting('about') || '(no description given)'}`;
+// Lines the owner has not filled in yet, like "Size: [write the size]", are left out, so the AI does not write around the blank.
+const facts = () => setting('about').split('\n').filter(l => !/\[(write|ADD)\b/i.test(l)).join('\n').trim();
+const about = () => `About the business:\nName: ${setting('business_name') || '(not given)'}\n${facts() || '(no description given)'}`;
 
 // A made-up placeholder would print as a blank, so turn it into a visible gap for the owner to fill.
 const known = t => t.replace(/\{\{\s*([^}|]+?)\s*(\|[^}]*)?\}\}/g, (m, k) => ['first_name', 'name', 'company'].includes(k) ? m : `[ADD: ${k}]`);
@@ -91,7 +94,7 @@ const known = t => t.replace(/\{\{\s*([^}|]+?)\s*(\|[^}]*)?\}\}/g, (m, k) => ['f
 const signOff = t => t.replace(/\n[ \t]*\{\{\s*company\s*(\|[^}]*)?\}\}[ \t.]*\s*$/, () => '\n' + (setting('business_name') || '[ADD: your business name]'));
 
 export async function writeCampaign(goal) {
-  if (!setting('about')) throw new UserError('Describe your product in Settings first, so the emails are accurate.');
+  if (!facts()) throw new UserError('Describe your product in Settings first, so the emails are accurate.');
   const email = obj({ subject: text, body: text });
   const r = await ask(`You write emails that a business sends to its existing customers: one first email and two follow-ups.
 ${RULES}${spelling()}

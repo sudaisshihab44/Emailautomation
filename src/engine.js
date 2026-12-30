@@ -136,7 +136,8 @@ async function sendStep(c, e, now, live) {
     if (kind === 'bounce') stopContact(contact.id, 'bounced');
     if (kind === 'retry' || kind === 'pause') {
       run("UPDATE enrollments SET next_step=?, due_at=?, status='active' WHERE id=? AND status IN ('active','done')", e.next_step, now + 15 * 60000, e.id);
-      run('UPDATE campaigns SET status=?, note=?, next_send_at=? WHERE id=?', kind === 'pause' ? 'paused' : 'running',
+      // A retry keeps the status: the owner may have pressed Pause while this email was being sent.
+      run("UPDATE campaigns SET status=CASE ? WHEN 'pause' THEN 'paused' ELSE status END, note=?, next_send_at=? WHERE id=?", kind,
         (kind === 'pause' ? 'Paused because the mail server refused: ' : 'Will retry in 15 minutes: ') + text, now + 15 * 60000, c.id);
     }
     return kind;
@@ -144,7 +145,7 @@ async function sendStep(c, e, now, live) {
 }
 
 function guardBounces(c) {
-  const r = get(`SELECT COUNT(*) n, SUM(status='bounced') b FROM messages WHERE campaign_id=? AND direction='out' AND status IN ${COUNTED}`, c.id);
+  const r = get(`SELECT COUNT(*) n, SUM(status='bounced') b FROM messages WHERE campaign_id=? AND id>? AND direction='out' AND status IN ${COUNTED}`, c.id, c.bounce_from);
   if (r.n >= 50 && r.b / r.n > 0.05) {
     run("UPDATE campaigns SET status='paused', note=? WHERE id=?", `Paused to protect your sender reputation: ${r.b} of ${r.n} emails bounced. Clean the list before resuming.`, c.id);
     return true;
@@ -168,8 +169,11 @@ export async function tick(now = Date.now()) {
   if (busy || stopping) return;
   busy = true;
   try {
-    for (const c of all("SELECT * FROM campaigns WHERE status='running' AND approved_at IS NOT NULL")) {
+    for (const { id } of all("SELECT id FROM campaigns WHERE status='running'")) {
       if (stopping) break;
+      // Read again each time: it may have been paused or edited while another campaign was sending.
+      const c = get("SELECT * FROM campaigns WHERE id=? AND status='running' AND approved_at IS NOT NULL", id);
+      if (!c) continue;
       const live = isLive();
       if (finishIfDone(c) || (live && guardBounces(c))) continue;
       if (!inWindow(c, now) || c.next_send_at > now) continue;
@@ -177,6 +181,8 @@ export async function tick(now = Date.now()) {
       if (!left) continue;
       const e = nextEnrollment(c, now);
       if (!e) continue;
+      const step = get('SELECT subject,body FROM steps WHERE campaign_id=? AND position=?', c.id, e.next_step), hole = step && missingWords(step);
+      if (hole) { run("UPDATE campaigns SET status='paused', approved_at=NULL, note=? WHERE id=?", hole, c.id); continue; }
       // Spread what is left of today's quota over what is left of today's window.
       const end = new Date(now).setHours(c.end_hour, 0, 0, 0);
       const gap = Math.max(60000, (end - now) / left * (0.6 + Math.random() * 0.5));
@@ -203,6 +209,14 @@ export async function simulateDay(id, now = Date.now()) {
 
 // Left by the AI where it did not know a fact. Must never reach a customer.
 export const GAP = /\[(ADD|write)\b/i;
+// What stays behind when only the [ADD: ...] part is deleted: "arrives in  days", "measures\ and".
+const HOLE = /[a-z,] {2,}[a-z]|[a-z]\\(?=\s)/i;
+// The same with the spaces tidied up. These can also be normal English, so they are only pointed out.
+const ODD = /\b(?:within|measures|policy of|policy is|costs|size of) (?:and|or|if|but|so)\b|\barrives? in days\b|\bcomes in a size\b/i;
+const near = (s, re) => { for (const t of [s.subject, s.body]) { const m = re.exec(t || ''); if (m) return t.slice(Math.max(0, m.index - 25), m.index + 30).replace(/\n/g, ' ').trim(); } return ''; };
+/** Says where words are missing in an email, or ''. */
+export function missingWords(s) { const x = near(s, HOLE); return x && `Words are missing near "${x}". Edit that sentence.`; }
+export function oddWords(s) { const x = near(s, HOLE) || near(s, ODD); return x && `Words may be missing near "${x}".`; }
 
 /** Records the owner's approval of exactly the version they were shown. */
 export function approveCampaign(id, version) {
@@ -213,13 +227,17 @@ export function approveCampaign(id, version) {
   if (c.ai_state === 'writing') throw new UserError('The emails are still being written. Please wait a moment.');
   if (!steps.length) throw new UserError('This campaign has no emails yet.');
   if (steps.some(s => GAP.test(s.subject + s.body))) throw new UserError('Fill in the [ADD: ...] parts before approving.');
-  run('UPDATE campaigns SET approved_at=? WHERE id=?', Date.now(), id);
+  const hole = steps.map(missingWords).find(Boolean);
+  if (hole) throw new UserError(hole);
+  run("UPDATE campaigns SET approved_at=?, note=CASE status WHEN 'paused' THEN '' ELSE note END WHERE id=?", Date.now(), id);
 }
 
 export function startCampaign(id) {
   const c = get('SELECT * FROM campaigns WHERE id=?', id);
   if (!c) throw new UserError('Campaign not found.');
   if (!c.approved_at) throw new UserError('Approve this campaign first.');
+  const hole = all('SELECT subject,body FROM steps WHERE campaign_id=?', id).map(missingWords).find(Boolean);
+  if (hole) throw new UserError(hole);
   if (isLive()) {
     if (!c.mailbox_id) throw new UserError('Choose a sending mailbox for this campaign first.');
     if (!setting('business_name') || !setting('address')) throw new UserError('Add your business name and address in Settings first. They go in the email footer.');
@@ -233,7 +251,7 @@ export function startCampaign(id) {
     if (!n) throw new UserError('There are no customers left to email in this campaign.');
     if (isLive() && all("SELECT k.email FROM enrollments e JOIN contacts k ON k.id=e.contact_id WHERE e.campaign_id=? AND e.status='active'", id).some(r => FAKE.test(r.email)))
       throw new UserError('This list contains sample addresses such as example.com. Delete them before sending real emails.');
-    run("UPDATE campaigns SET status='running', note='', next_send_at=0 WHERE id=?", id);
+    run("UPDATE campaigns SET status='running', note='', next_send_at=0, bounce_from=(SELECT COALESCE(MAX(id),0) FROM messages) WHERE id=?", id);
     return n;
   });
 }
@@ -245,6 +263,8 @@ function doubt(c) {
   const steps = all('SELECT subject,body FROM steps WHERE campaign_id=?', c.id), text = steps.map(s => s.subject + '\n' + s.body).join('\n');
   const facts = [setting('about'), c.ai_goal, setting('business_name'), setting('address')].join('\n'), known = new Set(figures(facts));
   if (GAP.test(text)) return 'A fact is missing. Fill in the [ADD: ...] parts.';
+  const words = steps.map(oddWords).find(Boolean);
+  if (words) return words;
   const odd = figures(text).find(n => !known.has(n));
   if (odd) return `The emails contain the number ${odd}, which is not in your product description.`;
   const claim = ['free', 'guarantee', 'discount', 'refund', 'warranty', 'cure', 'certified'].find(w => new RegExp('\\b' + w, 'i').test(text) && !new RegExp('\\b' + w, 'i').test(facts));
