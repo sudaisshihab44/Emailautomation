@@ -1,0 +1,31 @@
+{
+  "name": "mail-desk",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=22.13"
+  },
+  "scripts": {
+    "start": "node --disable-warning=ExperimentalWarning src/server.js",
+    "reset-password": "node --disable-warning=ExperimentalWarning src/reset-password.js",
+    "test": "node --disable-warning=ExperimentalWarning --test \"test/*.test.js\""
+  },
+  "dependencies": {
+    "@anthropic-ai/sdk": "^1.25.0",
+    "csv-parse": "^7.0.3",
+    "express": "^5.3.0",
+    "imapflow": "^2.15.3",
+    "mailparser": "^3.15.17",
+    "nodemailer": "^11.4.1"
+  },
+  "devDependencies": {
+    "hoodiecrow-imap": "^3.3.1",
+    "smtp-server": "^3.23.5"
+  },
+  "overrides": {
+    "hoodiecrow-imap": {
+      "smtp-server": "$smtp-server"
+    }
+  }
+}

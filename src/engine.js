@@ -1,0 +1,336 @@
+import nodemailer from 'nodemailer';
+import crypto from 'node:crypto';
+import { all, get, run, tx, setting, setSetting, isLive, unseal } from './db.js';
+import { render, stopContact, isBlocked, ALLOWED } from './contacts.js';
+
+export const DAY = 86400000;
+const COUNTED = "('sent','sending','unknown','bounced')";
+export const startOfDay = now => new Date(now).setHours(0, 0, 0, 0);
+export class UserError extends Error {}
+
+export function transport(m) {
+  const local = ['127.0.0.1', 'localhost'].includes(m.smtp_host);
+  return nodemailer.createTransport({
+    host: m.smtp_host, port: m.smtp_port, secure: m.smtp_port === 465, requireTLS: m.smtp_port !== 465 && !local,
+    auth: { user: m.username, pass: unseal(m.secret) },
+    connectionTimeout: 20000, greetingTimeout: 20000, socketTimeout: 60000, disableFileAccess: true, disableUrlAccess: true,
+  });
+}
+
+const sentSince = (col, id, since, live) => get(
+  `SELECT COUNT(*) n FROM messages WHERE direction='out' AND at>=? AND ${col}=? AND status ${live ? 'IN ' + COUNTED : "='test'"}`, since, id).n;
+
+export function allowance(c, now, live = isLive()) {
+  let limit = Math.min(100, c.daily_limit);
+  if (c.ramp) {
+    const days = get(`SELECT COUNT(DISTINCT localday(at)) n FROM messages
+      WHERE campaign_id=? AND at<? AND status ${live ? 'IN ' + COUNTED : "='test'"}`, c.id, startOfDay(now)).n;
+    limit = Math.min(limit, 20 + 10 * days);
+  }
+  let left = limit - sentSince('campaign_id', c.id, startOfDay(now), live);
+  if (live && c.mailbox_id) {
+    const m = get('SELECT daily_limit FROM mailboxes WHERE id=?', c.mailbox_id);
+    left = Math.min(left, m.daily_limit - sentSince('mailbox_id', c.mailbox_id, startOfDay(now), true));
+  }
+  return Math.max(0, left);
+}
+
+export function inWindow(c, now) {
+  const d = new Date(now);
+  return c.days.split(',').includes(String(d.getDay())) && d.getHours() >= c.start_hour && d.getHours() < c.end_hour;
+}
+
+/** When a running campaign sends next, and what it is waiting for: '' (nothing), 'hours', 'followup', 'limit' or 'pace'. */
+export function nextSend(c, now = Date.now()) {
+  const due = get(`SELECT MIN(e.due_at) d FROM enrollments e JOIN contacts k ON k.id=e.contact_id WHERE e.campaign_id=? AND e.status='active' AND ${ALLOWED}`, c.id).d;
+  if (due === null) return { at: null, why: '' };
+  let at = Math.max(now, due, c.next_send_at), why = due > now && due >= c.next_send_at ? 'followup' : c.next_send_at > now ? 'pace' : '';
+  if (startOfDay(at) === startOfDay(now) && !allowance(c, now)) { at = new Date(now).setHours(24, 0, 0, 0); why = 'limit'; }
+  for (let i = 0; i < 9 && !inWindow(c, at); i++) { // move to today's opening time, or else to the next day
+    const open = new Date(at).setHours(c.start_hour, 0, 0, 0);
+    at = at < open && inWindow(c, open) ? open : new Date(at).setHours(24, 0, 0, 0);
+    if (!why || why === 'pace') why = 'hours';
+  }
+  return { at, why };
+}
+
+const nextEnrollment = (c, now) => get(`SELECT e.* FROM enrollments e JOIN contacts k ON k.id=e.contact_id
+  WHERE e.campaign_id=? AND e.status='active' AND e.due_at<=? AND ${ALLOWED}
+  ORDER BY e.next_step DESC, e.id LIMIT 1`, c.id, now);
+
+export function footer(contact) {
+  const base = setting('public_url').replace(/\/+$/, '');
+  const who = [setting('business_name'), setting('address')].filter(Boolean).join(', ');
+  return `\n\n--\n${who ? who + '\n' : ''}` + (base ? `Unsubscribe: ${base}/u/${contact.token}` : 'To stop these emails, reply STOP.');
+}
+
+function newMessageId(from) { return `<${crypto.randomUUID()}@${from.split('@')[1] || 'maildesk.test'}>`; }
+
+/** What did a failed SMTP attempt mean? Decides between bounce, retry and pausing. */
+export function classify(e) {
+  const code = e.responseCode, text = `${e.response || ''} ${e.message}`;
+  if (e.code === 'EAUTH') return 'pause';
+  if (!code) return e.command === 'DATA' ? 'unknown' : 'retry'; // lost connection mid-message: may have been delivered
+  if (code < 500) return 'retry';
+  if (e.command === 'RCPT TO' && /5\.1\.[0-36]|user unknown|no such user|does not exist|mailbox (unavailable|not found)|invalid recipient/i.test(text)) return 'bounce';
+  return 'pause';
+}
+
+async function deliver(m, msg, headers = {}) {
+  const t = transport(m);
+  try {
+    await t.sendMail({ from: { name: m.name || '', address: m.email }, to: { name: '', address: msg.to_addr }, subject: msg.subject, text: msg.body,
+      messageId: msg.message_id, inReplyTo: msg.refs ? msg.refs.split(' ').at(-1) : undefined, references: msg.refs || undefined, headers });
+  } finally { t.close(); }
+}
+
+function threadRefs(threadId) {
+  return all("SELECT message_id FROM messages WHERE thread_id=? AND message_id IS NOT NULL AND status NOT IN ('failed','test') ORDER BY at, id", threadId)
+    .map(r => r.message_id).slice(-20).join(' ');
+}
+
+function insertOut(x) {
+  const r = run(`INSERT INTO messages(thread_id,mailbox_id,campaign_id,enrollment_id,step,direction,message_id,refs,from_addr,to_addr,subject,body,status,at)
+    VALUES(?,?,?,?,?,'out',?,?,?,?,?,?,?,?)`, x.thread_id, x.mailbox_id ?? null, x.campaign_id ?? null, x.enrollment_id ?? null, x.step ?? null,
+    x.message_id, x.refs, x.from_addr, x.to_addr, x.subject, x.body, x.status, x.at);
+  run('UPDATE threads SET last_at=? WHERE id=?', x.at, x.thread_id);
+  return Number(r.lastInsertRowid);
+}
+
+async function sendStep(c, e, now, live) {
+  const steps = all('SELECT * FROM steps WHERE campaign_id=? ORDER BY position', c.id);
+  const step = steps[e.next_step], next = steps[e.next_step + 1];
+  const contact = get('SELECT * FROM contacts WHERE id=?', e.contact_id);
+  const m = c.mailbox_id ? get('SELECT * FROM mailboxes WHERE id=?', c.mailbox_id) : null;
+  // The database is advanced before the network call, so a crash can never send the same step twice.
+  const { id, msg } = tx(() => {
+    let thread = e.thread_id && get('SELECT * FROM threads WHERE id=?', e.thread_id);
+    let subject = render(step.subject, contact).replace(/\s+/g, ' ').trim();
+    if (thread && !subject) subject = 'Re: ' + thread.subject;
+    if (!thread) {
+      const r = run('INSERT INTO threads(contact_id,mailbox_id,subject,last_at) VALUES(?,?,?,?)', contact.id, c.mailbox_id, subject, now);
+      thread = { id: Number(r.lastInsertRowid) };
+    }
+    const from = m?.email || 'test@maildesk.test';
+    const msg = { thread_id: thread.id, mailbox_id: c.mailbox_id, campaign_id: c.id, enrollment_id: e.id, step: e.next_step,
+      message_id: newMessageId(from), refs: threadRefs(thread.id), from_addr: from, to_addr: contact.email, subject,
+      body: render(step.body, contact) + footer(contact), status: live ? 'sending' : 'test', at: now };
+    const id = insertOut(msg);
+    run('UPDATE enrollments SET thread_id=?, next_step=next_step+1, status=?, due_at=? WHERE id=?',
+      thread.id, next ? 'active' : 'done', next ? now + next.delay_days * DAY : 0, e.id);
+    return { id, msg };
+  });
+  if (!live) return 'test';
+
+  const base = setting('public_url').replace(/\/+$/, '');
+  const headers = { 'List-Unsubscribe': (base ? `<${base}/u/${contact.token}>, ` : '') + `<mailto:${m.email}?subject=unsubscribe>` };
+  if (base) headers['List-Unsubscribe-Post'] = 'List-Unsubscribe=One-Click';
+  try {
+    await deliver(m, msg, headers);
+    run("UPDATE messages SET status='sent' WHERE id=?", id);
+    run("UPDATE campaigns SET note='' WHERE id=?", c.id);
+    return 'sent';
+  } catch (err) {
+    const kind = classify(err), text = String(err.message).slice(0, 300);
+    run('UPDATE messages SET status=?, error=? WHERE id=?', kind === 'unknown' ? 'unknown' : kind === 'bounce' ? 'bounced' : 'failed', text, id);
+    if (kind === 'bounce') stopContact(contact.id, 'bounced');
+    if (kind === 'retry' || kind === 'pause') {
+      run("UPDATE enrollments SET next_step=?, due_at=?, status='active' WHERE id=? AND status IN ('active','done')", e.next_step, now + 15 * 60000, e.id);
+      run('UPDATE campaigns SET status=?, note=?, next_send_at=? WHERE id=?', kind === 'pause' ? 'paused' : 'running',
+        (kind === 'pause' ? 'Paused because the mail server refused: ' : 'Will retry in 15 minutes: ') + text, now + 15 * 60000, c.id);
+    }
+    return kind;
+  }
+}
+
+function guardBounces(c) {
+  const r = get(`SELECT COUNT(*) n, SUM(status='bounced') b FROM messages WHERE campaign_id=? AND direction='out' AND status IN ${COUNTED}`, c.id);
+  if (r.n >= 50 && r.b / r.n > 0.05) {
+    run("UPDATE campaigns SET status='paused', note=? WHERE id=?", `Paused to protect your sender reputation: ${r.b} of ${r.n} emails bounced. Clean the list before resuming.`, c.id);
+    return true;
+  }
+}
+
+function finishIfDone(c) {
+  if (get(`SELECT 1 x FROM enrollments e JOIN contacts k ON k.id=e.contact_id WHERE e.campaign_id=? AND e.status='active' AND ${ALLOWED} LIMIT 1`, c.id)) return false;
+  run("UPDATE campaigns SET status='done', note='' WHERE id=?", c.id);
+  return true;
+}
+
+// Addresses reserved for examples. Real mail to them always bounces.
+const FAKE = /[@.](example\.(com|org|net)|example|test|invalid|localhost)$/i;
+
+let busy = false, stopping = false;
+export const isBusy = () => busy;
+/** Lets the email being sent finish, then stops. */
+export async function stop() { stopping = true; for (let i = 0; i < 800 && busy; i++) await new Promise(r => setTimeout(r, 100)); }
+export async function tick(now = Date.now()) {
+  if (busy || stopping) return;
+  busy = true;
+  try {
+    for (const c of all("SELECT * FROM campaigns WHERE status='running' AND approved_at IS NOT NULL")) {
+      if (stopping) break;
+      const live = isLive();
+      if (finishIfDone(c) || (live && guardBounces(c))) continue;
+      if (!inWindow(c, now) || c.next_send_at > now) continue;
+      const left = allowance(c, now, live);
+      if (!left) continue;
+      const e = nextEnrollment(c, now);
+      if (!e) continue;
+      // Spread what is left of today's quota over what is left of today's window.
+      const end = new Date(now).setHours(c.end_hour, 0, 0, 0);
+      const gap = Math.max(60000, (end - now) / left * (0.6 + Math.random() * 0.5));
+      run('UPDATE campaigns SET next_send_at=? WHERE id=?', Math.round(now + gap), c.id);
+      await sendStep(c, e, now, live);
+    }
+  } finally { busy = false; }
+}
+
+/** Test mode only: record one full day's sending immediately. */
+export async function simulateDay(id, now = Date.now()) {
+  if (isLive()) throw new UserError('Simulation is only available in test mode.');
+  if (busy) throw new UserError('Busy, please try again.');
+  busy = true;
+  try {
+    const c = get('SELECT * FROM campaigns WHERE id=?', id);
+    if (c?.status !== 'running') throw new UserError('Start the campaign first.');
+    let n = 0, e;
+    for (let left = allowance(c, now, false); left > 0 && (e = nextEnrollment(c, now)); left--) { await sendStep(c, e, now, false); n++; }
+    finishIfDone(c);
+    return n;
+  } finally { busy = false; }
+}
+
+// Left by the AI where it did not know a fact. Must never reach a customer.
+export const GAP = /\[(ADD|write)\b/i;
+
+/** Records the owner's approval of exactly the version they were shown. */
+export function approveCampaign(id, version) {
+  const c = get('SELECT * FROM campaigns WHERE id=?', id);
+  if (!c || !['draft', 'paused'].includes(c.status)) throw new UserError('This campaign cannot be approved now.');
+  if (c.version !== version) throw new UserError('This campaign was changed after you opened it. Reload and check it again.');
+  const steps = all('SELECT subject,body FROM steps WHERE campaign_id=?', id);
+  if (c.ai_state === 'writing') throw new UserError('The emails are still being written. Please wait a moment.');
+  if (!steps.length) throw new UserError('This campaign has no emails yet.');
+  if (steps.some(s => GAP.test(s.subject + s.body))) throw new UserError('Fill in the [ADD: ...] parts before approving.');
+  run('UPDATE campaigns SET approved_at=? WHERE id=?', Date.now(), id);
+}
+
+export function startCampaign(id) {
+  const c = get('SELECT * FROM campaigns WHERE id=?', id);
+  if (!c) throw new UserError('Campaign not found.');
+  if (!c.approved_at) throw new UserError('Approve this campaign first.');
+  if (isLive()) {
+    if (!c.mailbox_id) throw new UserError('Choose a sending mailbox for this campaign first.');
+    if (!setting('business_name') || !setting('address')) throw new UserError('Add your business name and address in Settings first. They go in the email footer.');
+  }
+  return tx(() => {
+    if (c.status === 'draft') {
+      run(`INSERT OR IGNORE INTO enrollments(campaign_id,contact_id) SELECT ?, k.id FROM contacts k WHERE ${ALLOWED}
+        AND (?='' OR k.id IN (SELECT contact_id FROM contact_lists WHERE list=?))`, id, c.list, c.list);
+    }
+    const n = get(`SELECT COUNT(*) n FROM enrollments e JOIN contacts k ON k.id=e.contact_id WHERE e.campaign_id=? AND e.status='active' AND ${ALLOWED}`, id).n;
+    if (!n) throw new UserError('There are no customers left to email in this campaign.');
+    if (isLive() && all("SELECT k.email FROM enrollments e JOIN contacts k ON k.id=e.contact_id WHERE e.campaign_id=? AND e.status='active'", id).some(r => FAKE.test(r.email)))
+      throw new UserError('This list contains sample addresses such as example.com. Delete them before sending real emails.');
+    run("UPDATE campaigns SET status='running', note='', next_send_at=0 WHERE id=?", id);
+    return n;
+  });
+}
+
+const AUTO_DELAY = 30 * 60000; // time for the owner to read or stop it
+const figures = t => (t.match(/\d[\d.,]*/g) || []).map(n => n.replace(/,/g, '').replace(/\.0*$/, ''));
+/** A reason to leave AI-written emails for the owner, or '' when they may go out unread. */
+function doubt(c) {
+  const steps = all('SELECT subject,body FROM steps WHERE campaign_id=?', c.id), text = steps.map(s => s.subject + '\n' + s.body).join('\n');
+  const facts = [setting('about'), c.ai_goal, setting('business_name'), setting('address')].join('\n'), known = new Set(figures(facts));
+  if (GAP.test(text)) return 'A fact is missing. Fill in the [ADD: ...] parts.';
+  const odd = figures(text).find(n => !known.has(n));
+  if (odd) return `The emails contain the number ${odd}, which is not in your product description.`;
+  const claim = ['free', 'guarantee', 'discount', 'refund', 'warranty', 'cure', 'certified'].find(w => new RegExp('\\b' + w, 'i').test(text) && !new RegExp('\\b' + w, 'i').test(facts));
+  if (claim) return `The emails say "${claim}", which is not in your product description.`;
+  const who = `FROM contacts k JOIN contact_lists l ON l.contact_id=k.id WHERE l.list=? AND ${ALLOWED}`;
+  if (!c.list) return 'It goes to all customers, not to one list.';
+  const again = get(`SELECT COUNT(*) n ${who} AND (EXISTS(SELECT 1 FROM enrollments e JOIN campaigns o ON o.id=e.campaign_id WHERE e.contact_id=k.id AND e.status='active' AND o.status IN ('running','paused') AND o.id<>?)
+    OR EXISTS(SELECT 1 FROM messages m JOIN threads t ON t.id=m.thread_id WHERE t.contact_id=k.id AND m.campaign_id IS NOT NULL AND m.status IN ${COUNTED} AND m.at>?))`, c.list, c.id, Date.now() - 30 * DAY).n;
+  if (again) return `${again} of these people are already in another campaign, or got a campaign email in the last 30 days.`;
+  const unchecked = get(`SELECT COUNT(*) n ${who} AND k.verify=''`, c.list).n;
+  if (unchecked > 50) return `${unchecked} addresses have not been checked yet. Check them in Customers first.`;
+  return '';
+}
+/** Approves and starts a draft unless something is doubtful; then the reason is kept for the owner. The first email waits 30 minutes. */
+function startIfSafe(c) {
+  let why = doubt(c);
+  if (!why) try { approveCampaign(c.id, c.version); startCampaign(c.id); } catch (e) { if (!(e instanceof UserError)) throw e; why = e.message; }
+  if (why) run('UPDATE campaigns SET approved_at=NULL, note=? WHERE id=?', 'Needs a look. ' + why, c.id);
+  else run('UPDATE campaigns SET next_send_at=? WHERE id=?', Date.now() + AUTO_DELAY, c.id);
+  return !why;
+}
+/** For an owner who switched auto-approve on: runs as soon as the AI has written the emails of an import. */
+export function autoApprove(id) {
+  const c = get('SELECT * FROM campaigns WHERE id=?', id);
+  if (setting('auto_approve') !== '1' || c?.auto !== 1 || c.status !== 'draft' || c.ai_state || !startIfSafe(c)) return false;
+  run('UPDATE campaigns SET auto=2 WHERE id=?', id);
+  return true;
+}
+/** The "Approve all" button: only the drafts the owner had on screen. */
+export function approveAll(ids) {
+  const out = { started: 0, held: 0 };
+  for (const id of new Set(ids)) {
+    const c = get("SELECT * FROM campaigns WHERE id=? AND status='draft' AND approved_at IS NULL AND ai_state=''", id);
+    if (c) out[startIfSafe(c) ? 'started' : 'held']++;
+  }
+  return out;
+}
+
+/** Changing mode pauses everything, and going live discards test sends so those customers get the real email. */
+export function setMode(mode) {
+  if (busy) throw new UserError('An email is being sent. Please try again in a moment.');
+  tx(() => {
+    run("UPDATE campaigns SET status='paused' WHERE status='running'");
+    if (mode === 'live') {
+      for (const r of all("SELECT enrollment_id id, MIN(step) step FROM messages WHERE status='test' AND enrollment_id IS NOT NULL GROUP BY enrollment_id")) {
+        run("UPDATE enrollments SET next_step=?, due_at=0, status='active' WHERE id=? AND status IN ('active','done')", r.step, r.id);
+        run("UPDATE campaigns SET status='paused' WHERE status='done' AND id=(SELECT campaign_id FROM enrollments WHERE id=?)", r.id);
+      }
+      run("DELETE FROM messages WHERE status='test'");
+      run('UPDATE enrollments SET thread_id=NULL WHERE thread_id NOT IN (SELECT thread_id FROM messages)');
+      run('DELETE FROM drafts WHERE thread_id IS NOT NULL AND thread_id NOT IN (SELECT thread_id FROM messages)');
+      run('DELETE FROM threads WHERE id NOT IN (SELECT thread_id FROM messages)');
+    }
+    setSetting('mode', mode);
+  });
+}
+
+/** One email written by hand: a reply in a thread, or a new conversation. */
+export async function sendManual({ thread_id, contact, mailbox_id, subject, body }) {
+  const live = isLive(), now = Date.now();
+  const m = mailbox_id ? get('SELECT * FROM mailboxes WHERE id=?', mailbox_id) : null;
+  if (live && !m) throw new UserError('Choose a mailbox to send from.');
+  if (contact.status === 'unsubscribed') throw new UserError('This customer has unsubscribed, so the email was not sent.');
+  if (live && FAKE.test(contact.email)) throw new UserError('This is a sample address, so the email was not sent.');
+  if (isBlocked(contact.email)) throw new UserError('This address is on your never-email list, so the email was not sent.');
+  if (GAP.test(subject + body)) throw new UserError('Fill in the [ADD: ...] parts before sending.');
+  if (live && sentSince('mailbox_id', m.id, startOfDay(now), true) >= m.daily_limit) throw new UserError("This mailbox has reached today's limit.");
+  const { id, msg } = tx(() => {
+    if (!thread_id) thread_id = Number(run('INSERT INTO threads(contact_id,mailbox_id,subject,last_at) VALUES(?,?,?,?)', contact.id, m?.id ?? null, subject, now).lastInsertRowid);
+    const from = m?.email || 'test@maildesk.test';
+    const msg = { thread_id, mailbox_id: m?.id, message_id: newMessageId(from), refs: threadRefs(thread_id), from_addr: from,
+      to_addr: contact.email, subject, body, status: live ? 'sending' : 'test', at: now };
+    return { id: insertOut(msg), msg };
+  });
+  if (live) {
+    try { await deliver(m, msg); run("UPDATE messages SET status='sent' WHERE id=?", id); }
+    catch (e) {
+      run('UPDATE messages SET status=?, error=? WHERE id=?', classify(e) === 'unknown' ? 'unknown' : 'failed', String(e.message).slice(0, 300), id);
+      throw new UserError('Not sent: ' + e.message);
+    }
+  }
+  return thread_id;
+}
+
+/** Sends interrupted by a crash may or may not have gone out: flag them, never repeat them. */
+export function recover() {
+  run("UPDATE campaigns SET status='paused', note='Please approve this campaign to continue.' WHERE status='running' AND approved_at IS NULL");
+  run("UPDATE messages SET status='unknown', error='The app stopped while sending. Check your Sent folder.' WHERE status='sending'");
+}
