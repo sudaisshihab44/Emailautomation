@@ -77,7 +77,7 @@ test('request limits', async () => {
 });
 test('activity log says what happened, without secrets; logins are stored as fingerprints', async () => {
   const id = (await call('/api/contacts?q=ann@shop')).j.rows[0].id;
-  await call(`/api/contacts/${id}/delete`, { body: {} }); await call('/api/contacts/export'); await call('/api/password', { body: { current: 'nope-nope-nope', next: 'secret-new-password' } }); await call('/api/password', { body: { current: PW, next: 'secret-new-password' } });
+  await call(`/api/contacts/${id}/delete`, { body: {} }); assert.equal((await fetch(base + '/api/replies/export')).status, 401); await call('/api/contacts/export'); await call('/api/password', { body: { current: 'nope-nope-nope', next: 'secret-new-password' } }); await call('/api/password', { body: { current: PW, next: 'secret-new-password' } });
   const l = (await call('/api/log')).j, has = (a, d) => l.some(x => x.action === a && (d === undefined || x.detail === d));
   assert.ok(has('Deleted a customer', 'ann@shop.test')); assert.ok(has('Downloaded all customers')); assert.equal(l.filter(x => x.action === 'Changed the password').length, 1); assert.ok(l.some(x => x.action === 'Wrong password' && x.ip === '2001:db8:1:2::/64'));
   assert.ok(!/secret-new-password|long-enough-1/.test(JSON.stringify(l)));

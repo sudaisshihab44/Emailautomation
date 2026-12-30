@@ -33,6 +33,7 @@ Add keys in Settings. They are stored encrypted. Each client should use their ow
 - The sending hours are the night pause. They use the time zone chosen in Settings, Sending, and follow summer and winter clock changes.
 - The never-email list in Settings blocks single addresses or whole domains, in campaigns and in emails written by hand.
 - **Export CSV** in Customers saves the whole list with status and check results.
+- **Export replies** in Inbox saves everyone who replied, with their last message and the whole conversation.
 
 ## Connect a mailbox
 

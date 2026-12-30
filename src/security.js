@@ -84,7 +84,7 @@ const ACTIONS = {
 /** Writes down what was done, once it has worked. Details are read first, because a delete removes them. */
 export function record(req, res, next) {
   const path = req.path.replace(/\/+$/, '').toLowerCase(), id = /^\/\w+\/(\d+)(?=\/|$)/.exec(path)?.[1];
-  const make = path === '/contacts/export' && req.method === 'GET' ? () => ['Downloaded all customers'] : req.method === 'POST' && ACTIONS[id ? path.replace(/\/\d+/, '/:id') : path];
+  const make = path === '/contacts/export' && req.method === 'GET' ? () => ['Downloaded all customers'] : path === '/replies/export' && req.method === 'GET' ? () => ['Downloaded all replies'] : req.method === 'POST' && ACTIONS[id ? path.replace(/\/\d+/, '/:id') : path];
   if (make) {
     const [action, detail] = make({ params: { id }, body: req.body });
     res.on('finish', () => { if (res.statusCode < 400 && action) try { log(visitor(req), action, detail); } catch (e) { console.error('Activity log:', e.message); } });

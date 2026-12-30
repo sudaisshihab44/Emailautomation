@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { db, all, get, run, tx, setting, setSetting, isLive, seal } from './db.js';
 import { importContacts, addContact, validEmail, render, stopContact, deleteContacts, ALLOWED, BAD } from './contacts.js';
+import { toCsv, repliesCsv } from './exports.js';
 import * as reoon from './reoon.js';
 import * as ai from './ai.js';
 import * as ops from './ops.js';
@@ -115,6 +116,7 @@ api.get('/today', (req, res) => {
 });
 
 // ---------- Customers ----------
+const sendCsv = (res, name, text) => res.set({ 'Content-Type': 'text/csv; charset=utf-8', 'Content-Disposition': `attachment; filename="${name}"`, 'Cache-Control': 'no-store' }).send(text);
 api.get('/contacts', (req, res) => {
   const q = `%${str(req.query.q).replace(/[\\%_]/g, '\\$&')}%`, st = str(req.query.status), li = str(req.query.list), pageNo = Math.max(0, Number(req.query.page) | 0);
   const where = `WHERE (email LIKE ? ESCAPE '\\' OR name LIKE ? ESCAPE '\\' OR company LIKE ? ESCAPE '\\') AND (?='' OR status=? OR (?='bad' AND verify IN ${BAD})) AND (?='' OR id IN (SELECT contact_id FROM contact_lists WHERE list=?))`;
@@ -182,11 +184,9 @@ api.post('/lists/delete', (req, res) => {
 api.get('/contacts/export', (req, res) => {
   const rows = all("SELECT k.*, (SELECT group_concat(list, '; ') FROM contact_lists WHERE contact_id=k.id) lists FROM contacts k ORDER BY id").map(r => ({ ...r, f: JSON.parse(r.fields) }));
   const base = ['email', 'name', 'company', 'status', 'address_check', 'lists'], extra = [...new Set(rows.flatMap(r => Object.keys(r.f)))].filter(k => !base.includes(k));
-  // A leading quote stops spreadsheet programs from running a cell as a formula.
-  const cell = v => { v = String(v ?? ''); if (/^[=+\-@\t\r]/.test(v)) v = "'" + v; return /[",\r\n]/.test(v) ? `"${v.replace(/"/g, '""')}"` : v; };
-  res.set({ 'Content-Type': 'text/csv; charset=utf-8', 'Content-Disposition': 'attachment; filename="customers.csv"', 'Cache-Control': 'no-store' });
-  res.send('\uFEFF' + [[...base, ...extra], ...rows.map(r => [r.email, r.name, r.company, r.status, r.verify, r.lists, ...extra.map(k => r.f[k])])].map(l => l.map(cell).join(',')).join('\r\n'));
+  sendCsv(res, 'customers.csv', toCsv([[...base, ...extra], ...rows.map(r => [r.email, r.name, r.company, r.status, r.verify, r.lists, ...extra.map(k => r.f[k])])]));
 });
+api.get('/replies/export', (req, res) => sendCsv(res, 'replies.csv', repliesCsv()));
 api.get('/check/balance', async (req, res) => res.json({ ...await reoon.balance(), unchecked: reoon.uncheckedCount() }));
 api.post('/check', async (req, res) => res.json({ total: await reoon.startCheck() }));
 
