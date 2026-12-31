@@ -79,6 +79,7 @@ async function ask(system, content, schema) {
 
 const RULES = `Write plain text in simple, friendly language, as one person writing to another. Keep it short.
 Use only facts given under "About the business". Never invent prices, dates, discounts, stock, results or promises.
+The same goes for benefits: name only those listed there, and do not add what might follow from them, such as saving time, lasting longer, being safer or being kinder to other things. Do not mention or ask about sizes, colors or versions that are not listed. If there is little to say, write less.
 Where a needed fact is missing, write [ADD: what is needed] so the owner can fill it in.
 This app cannot attach files. Never offer or promise attachments, spec sheets, photos, videos, samples or calls, unless they are listed under "About the business".
 Do not add a signature block with contact details, an unsubscribe line or an address; the app adds those.`;
@@ -93,19 +94,42 @@ const known = t => t.replace(/\{\{\s*([^}|]+?)\s*(\|[^}]*)?\}\}/g, (m, k) => ['f
 // {{company}} is the customer's company. Alone on the last line it would sign our email with their name.
 const signOff = t => t.replace(/\n[ \t]*\{\{\s*company\s*(\|[^}]*)?\}\}[ \t.]*\s*$/, () => '\n' + (setting('business_name') || '[ADD: your business name]'));
 
+// The AI sometimes forgets the name at the end. "Emails are signed by: Sam" in the description says whose it is.
+function signed(t) {
+  const who = facts().match(/\bsigned by:?[ \t]*([^\n]{1,60})/i)?.[1].trim().replace(/\.$/, '');
+  return !who || t.trim().split('\n').at(-1).toLowerCase().includes(who.toLowerCase()) ? t : t.trimEnd() + '\n\n' + who;
+}
+
+// A first email that names the price or the shipping reads like an advert, so those wait for the first follow-up.
+const PRICE = /[$€£₹]\s?\d|\b\d+([.,]\d+)?\s?(dollars|usd|euros?|rupees)\b/i, OFFER = /\b(free|fast) (shipping|delivery)|\b(ships?|shipping|delivery|delivered)\b[^.\n]{0,20}\bfree\b/i;
+function misplaced(r, goal) {
+  if (PRICE.test(goal) || OFFER.test(goal)) return ''; // the owner asked for it
+  if ([PRICE, OFFER].some(x => x.test(r.first.subject + '\n' + r.first.body))) return 'The first email named the price or the shipping. Leave both out of it.';
+  return PRICE.test(facts()) && !PRICE.test(r.follow_up_1.body) ? 'The first follow-up did not give the price. Add it there.' : '';
+}
+
 export async function writeCampaign(goal) {
   if (!facts()) throw new UserError('Describe your product in Settings first, so the emails are accurate.');
   const email = obj({ subject: text, body: text });
-  const r = await ask(`You write emails that a business sends to its existing customers: one first email and two follow-ups.
+  const write = note => ask(`You write emails that a business sends to its existing customers: one first email and two follow-ups.
 ${RULES}${spelling()}
 Greet with "Hi {{first_name|there}},". You may use {{company|your business}} inside a sentence: it prints the customer's company, never ours, so do not sign off with it. Use no other placeholders in double braces.
-End each email with the name given under "About the business", written out as plain text.
-Each follow-up adds something useful in two to four sentences. Ask for one simple next step per email. Avoid pressure, capital letters and exclamation marks.`,
-    `${about()}\n\nWhat these emails are for:\n${goal}`, obj({ first: email, follow_up_1: email, follow_up_2: email }));
-  const steps = [r.first, r.follow_up_1, r.follow_up_2];
-  if (steps.some(s => typeof s?.subject !== 'string' || typeof s?.body !== 'string' || !s.body.trim())) throw explain(new Error('shape'));
+End all three emails with a blank line and then the sender's name alone on the last line, as plain text: the person who signs the emails if "About the business" names one, otherwise the business name.
+The first email is a short personal note, not an advert: at most 60 words, with one or two benefits. Open with the everyday problem the product solves, as a plain question or remark, not with "I wanted to share" or "I wanted to let you know". Do not call the product new unless "About the business" does. Leave out the price, shipping, discounts and how to order, unless the text under "What these emails are for" asks for them. End it with one easy question the customer can answer in a few words.
+Its subject is two to six plain words about the product, without praise or a promise.
+The first follow-up gives the price and shipping, when they are known, and says how to order. The second follow-up is a brief, polite last note.
+Each follow-up is two to four sentences. Ask for one simple next step per email. Avoid pressure, sales phrases, capital letters and exclamation marks.`,
+    `${about()}\n\nWhat these emails are for:\n${goal}${note ? '\n\nYour last version had a mistake. ' + note : ''}`, obj({ first: email, follow_up_1: email, follow_up_2: email }));
+  const parts = r => {
+    const steps = [r.first, r.follow_up_1, r.follow_up_2];
+    if (steps.some(s => typeof s?.subject !== 'string' || typeof s?.body !== 'string' || !s.body.trim())) throw explain(new Error('shape'));
+    return steps;
+  };
+  let r = await write(), steps = parts(r);
+  const wrong = misplaced(r, goal);
+  if (wrong) try { r = await write(wrong); steps = parts(r); } catch { /* the first version is still usable */ }
   // Follow-ups use an empty subject, so they stay in the same conversation.
-  return steps.map((s, i) => ({ delay_days: i ? 3 + i : 0, subject: i ? '' : known(s.subject), body: signOff(known(s.body)) }));
+  return steps.map((s, i) => ({ delay_days: i ? 3 + i : 0, subject: i ? '' : known(s.subject), body: signed(signOff(known(s.body))) }));
 }
 
 export async function draftReply(threadId) {
