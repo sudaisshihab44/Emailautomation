@@ -56,3 +56,9 @@ test('the AI is not shown lines the owner has not filled in', async () => {
   assert.match(asked, /\$79/); assert.match(asked, /Dishwasher/); assert.doesNotMatch(asked, /write the size|Returns:/); assert.match(asked, /cannot attach files/);
   setSetting('about', 'Size: [write the size]'); await assert.rejects(writeCampaign('x'), /Describe your product/);
 });
+test('a conversation goes on after its mailbox was removed', async () => {
+  const contact = get("SELECT * FROM contacts WHERE email='p0@x.com'"), id = Number(run("INSERT INTO threads(contact_id,mailbox_id,subject) VALUES(?,99,'Hi')", contact.id).lastInsertRowid); got.length = 0;
+  await engine.sendManual({ thread_id: id, contact, mailbox_id: 99, subject: 'Re: Hi', body: 'Hello again' });
+  assert.equal(got.length, 1); assert.match(got[0], /From: Me <me@shop\.com>/); assert.equal(get('SELECT mailbox_id m FROM threads WHERE id=?', id).m, 1);
+  await assert.rejects(engine.sendManual({ contact, mailbox_id: 99, subject: 'New', body: 'x' }), /Choose a mailbox/);
+});

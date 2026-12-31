@@ -325,7 +325,8 @@ export function setMode(mode) {
 /** One email written by hand: a reply in a thread, or a new conversation. */
 export async function sendManual({ thread_id, contact, mailbox_id, subject, body }) {
   const live = isLive(), now = Date.now();
-  const m = mailbox_id ? get('SELECT * FROM mailboxes WHERE id=?', mailbox_id) : null;
+  // A conversation whose mailbox was removed continues from the first one that is still connected.
+  const m = (mailbox_id && get('SELECT * FROM mailboxes WHERE id=?', mailbox_id)) || (thread_id && get('SELECT * FROM mailboxes ORDER BY id LIMIT 1')) || null;
   if (live && !m) throw new UserError('Choose a mailbox to send from.');
   if (contact.status === 'unsubscribed') throw new UserError('This customer has unsubscribed, so the email was not sent.');
   if (live && FAKE.test(contact.email)) throw new UserError('This is a sample address, so the email was not sent.');
@@ -334,6 +335,7 @@ export async function sendManual({ thread_id, contact, mailbox_id, subject, body
   if (live && sentSince('mailbox_id', m.id, startOfDay(now), true) >= m.daily_limit) throw new UserError("This mailbox has reached today's limit.");
   const { id, msg } = tx(() => {
     if (!thread_id) thread_id = Number(run('INSERT INTO threads(contact_id,mailbox_id,subject,last_at) VALUES(?,?,?,?)', contact.id, m?.id ?? null, subject, now).lastInsertRowid);
+    if (m) run('UPDATE threads SET mailbox_id=? WHERE id=?', m.id, thread_id);
     const from = m?.email || 'test@maildesk.test';
     const msg = { thread_id, mailbox_id: m?.id, message_id: newMessageId(from), refs: threadRefs(thread_id), from_addr: from,
       to_addr: contact.email, subject, body, status: live ? 'sending' : 'test', at: now };
