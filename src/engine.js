@@ -45,12 +45,13 @@ export function nextSend(c, now = Date.now()) {
   const first = get(`SELECT e.due_at d, e.next_step s FROM enrollments e JOIN contacts k ON k.id=e.contact_id WHERE e.campaign_id=? AND e.status='active' AND ${ALLOWED} ORDER BY e.due_at, e.next_step LIMIT 1`, c.id);
   if (!first) return { at: null, why: '' };
   const due = first.d;
-  let at = Math.max(now, due, c.next_send_at), why = first.s && due > now && due >= c.next_send_at ? 'followup' : Math.max(due, c.next_send_at) > now ? 'pace' : '';
+  let at = Math.max(now, due, c.next_send_at), why = at === now ? '' : due >= c.next_send_at ? (first.s ? 'followup' : 'safety')
+    : get('SELECT 1 x FROM messages WHERE campaign_id=? LIMIT 1', c.id) ? 'pace' : 'safety'; // before its first email, only the wait after an automatic approval holds it back
   if (startOfDay(at) === startOfDay(now) && !allowance(c, now)) { at = new Date(now).setHours(24, 0, 0, 0); why = 'limit'; }
   for (let i = 0; i < 9 && !inWindow(c, at); i++) { // move to today's opening time, or else to the next day
     const open = new Date(at).setHours(c.start_hour, 0, 0, 0);
     at = at < open && inWindow(c, open) ? open : new Date(at).setHours(24, 0, 0, 0);
-    if (!why || why === 'pace') why = 'hours';
+    if (['', 'pace', 'safety'].includes(why)) why = 'hours';
   }
   return { at, why };
 }
@@ -279,18 +280,18 @@ function doubt(c) {
   if (unchecked > 50) return `${unchecked} addresses have not been checked yet. Check them in Customers first.`;
   return '';
 }
-/** Approves and starts a draft unless something is doubtful; then the reason is kept for the owner. The first email waits 30 minutes. */
-function startIfSafe(c) {
+/** Approves and starts a draft unless something is doubtful; then the reason is kept for the owner. The first email waits 30 minutes, unless the owner chose to send right away. */
+function startIfSafe(c, wait = AUTO_DELAY) {
   let why = doubt(c);
   if (!why) try { approveCampaign(c.id, c.version); startCampaign(c.id); } catch (e) { if (!(e instanceof UserError)) throw e; why = e.message; }
   if (why) run('UPDATE campaigns SET approved_at=NULL, note=? WHERE id=?', 'Needs a look. ' + why, c.id);
-  else run('UPDATE campaigns SET next_send_at=? WHERE id=?', Date.now() + AUTO_DELAY, c.id);
+  else run('UPDATE campaigns SET next_send_at=? WHERE id=?', wait && Date.now() + wait, c.id);
   return !why;
 }
 /** For an owner who switched auto-approve on: runs as soon as the AI has written the emails of an import. */
 export function autoApprove(id) {
   const c = get('SELECT * FROM campaigns WHERE id=?', id);
-  if (setting('auto_approve') !== '1' || c?.auto !== 1 || c.status !== 'draft' || c.ai_state || !startIfSafe(c)) return false;
+  if (setting('auto_approve') !== '1' || c?.auto !== 1 || c.status !== 'draft' || c.ai_state || !startIfSafe(c, c.start_now ? 0 : AUTO_DELAY)) return false;
   run('UPDATE campaigns SET auto=2 WHERE id=?', id);
   return true;
 }
@@ -304,6 +305,17 @@ export function approveAll(ids) {
   return out;
 }
 
+/** Ends the wait of everyone who has not had the first email yet. Follow-ups keep their days, and a mail server problem keeps its pause. */
+export function releaseWaiting(id) {
+  if (get('SELECT status s FROM campaigns WHERE id=?', id)?.s !== 'running') throw new UserError('Start or resume this campaign first.');
+  tx(() => {
+    run("UPDATE enrollments SET due_at=0 WHERE campaign_id=? AND status='active' AND next_step=0", id);
+    run("UPDATE campaigns SET next_send_at=0 WHERE id=? AND note=''", id);
+  });
+}
+/** True when these new sending times open a campaign that is closed right now. */
+export const opensNow = (old, now = Date.now()) => { const c = get('SELECT * FROM campaigns WHERE id=?', old.id); return c.status === 'running' && !inWindow(old, now) && inWindow(c, now); };
+
 /** A campaign that can take more people. */
 export function openCampaign(id) {
   const c = get('SELECT * FROM campaigns WHERE id=?', id);
@@ -312,7 +324,7 @@ export function openCampaign(id) {
   return c;
 }
 /** Adds people to a campaign, so they get the same emails. Anyone it would be too much for is left out. */
-export function addPeople(id, ids, now = Date.now()) {
+export function addPeople(id, ids, now = Date.now(), wait = AUTO_DELAY) {
   const c = openCampaign(id), out = { added: 0, already: 0, busy: 0, blocked: 0 };
   tx(() => {
     for (const k of new Set(ids)) {
@@ -322,9 +334,11 @@ export function addPeople(id, ids, now = Date.now()) {
       if (get(`SELECT 1 x FROM enrollments e JOIN campaigns o ON o.id=e.campaign_id WHERE e.contact_id=? AND e.status='active' AND o.status IN ('running','paused')
         UNION SELECT 1 FROM messages m JOIN threads t ON t.id=m.thread_id WHERE t.contact_id=? AND m.campaign_id IS NOT NULL AND m.status IN ${COUNTED} AND m.at>?`, k, k, now - 30 * DAY)) { out.busy++; continue; }
       if (c.status === 'draft') run('INSERT INTO contact_lists VALUES(?,?)', k, c.list);
-      else run('INSERT INTO enrollments(campaign_id,contact_id,due_at) VALUES(?,?,?)', id, k, now + AUTO_DELAY);
+      else run('INSERT INTO enrollments(campaign_id,contact_id,due_at) VALUES(?,?,?)', id, k, wait && now + wait);
       out.added++;
     }
+    // Sending right away also skips the pause between two emails, but not the one after a mail server problem.
+    if (out.added && !wait) run("UPDATE campaigns SET next_send_at=0 WHERE id=? AND status='running' AND note=''", id);
     // A finished campaign waits for the owner to press Resume.
     if (out.added && c.status === 'done') run("UPDATE campaigns SET status='paused', next_send_at=0, note='' WHERE id=?", id);
   });

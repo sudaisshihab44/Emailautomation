@@ -61,6 +61,7 @@ for (const [table, col, def] of [['contacts', 'verify', "TEXT NOT NULL DEFAULT '
   // ai_state: '' = emails are there, 'writing' = the AI still has to write them, 'failed' = see ai_error
   ['campaigns', 'ai_state', "TEXT NOT NULL DEFAULT ''"], ['campaigns', 'ai_goal', "TEXT NOT NULL DEFAULT ''"], ['campaigns', 'ai_error', "TEXT NOT NULL DEFAULT ''"],
   ['campaigns', 'bounce_from', 'INTEGER NOT NULL DEFAULT 0'], // bounces are counted after this message, so a cleaned campaign can resume
+  ['campaigns', 'start_now', 'INTEGER NOT NULL DEFAULT 0'], // 1 = the owner asked for no wait after an automatic approval
   ['campaigns', 'auto', 'INTEGER NOT NULL DEFAULT 0']] // 1 = may be approved without the owner, 2 = was approved that way
  )
   if (!db.prepare(`PRAGMA table_info(${table})`).all().some(c => c.name === col)) db.exec(`ALTER TABLE ${table} ADD COLUMN ${col} ${def}`);

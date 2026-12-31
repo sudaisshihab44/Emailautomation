@@ -14,8 +14,10 @@ test('adding people: same emails, a 30 minute wait, nobody twice', async () => {
   assert.deepEqual(engine.addPeople(c, ['a', 'b', 'c', 'd', 'd'].map(x => id(x + '@w.com')), at), { added: 1, already: 1, busy: 1, blocked: 1, status: 'running' });
   assert.deepEqual(inside(c), ['a 0 active', 'd 0 active']);
   await engine.tick(at + MIN); await engine.tick(at + 29 * MIN); assert.deepEqual(inside(c), ['a 1 active', 'd 0 active']);
-  run('UPDATE campaigns SET next_send_at=0'); assert.equal(engine.nextSend(get('SELECT * FROM campaigns WHERE id=?', c), at + 2 * MIN).why, 'pace', 'a first email is not called a follow-up');
+  run('UPDATE campaigns SET next_send_at=0'); assert.equal(engine.nextSend(get('SELECT * FROM campaigns WHERE id=?', c), at + 2 * MIN).why, 'safety', 'a first email is not called a follow-up');
   await engine.tick(at + 31 * MIN); assert.deepEqual(inside(c), ['a 1 active', 'd 1 active']); assert.equal(get("SELECT body b FROM messages ORDER BY id DESC LIMIT 1").b.startsWith('A mail 0'), true);
+  run('UPDATE campaigns SET next_send_at=? WHERE id=?', at + 90 * MIN, c); assert.equal(engine.addPeople(c, [id('f@w.com')], at + 32 * MIN, 0).added, 1); await engine.tick(at + 32 * MIN); assert.equal(inside(c)[2], 'f 1 active', 'right away');
+  run("UPDATE campaigns SET next_send_at=?, note='Will retry in 15 minutes: x' WHERE id=?", at + 90 * MIN, c); engine.addPeople(c, [id('g@w.com')], at, 0); await engine.tick(at + 40 * MIN); assert.equal(inside(c)[3], 'g 0 active', 'a mail server problem still waits');
   const done = mk('D', 'done'); assert.equal(engine.addPeople(done, [id('e@w.com')], at).status, 'paused', 'a finished one waits for Resume');
   run('DELETE FROM campaigns'); run('DELETE FROM messages');
 });
@@ -37,4 +39,11 @@ test('a paused campaign never starts by being combined, and drafts work too', ()
   assert.deepEqual(engine.addPeople(d, [id('i@w.com'), id('g@w.com')]).added, 1); assert.equal(engine.combine([x, d], x).status, 'paused'); assert.deepEqual(inside(x).map(v => v[0]), ['a', 'b', 'g', 'h', 'i']);
   const short = mk('S', 'paused', 1); put(short, 'j@w.com'); engine.combine([x, short], x); const one = mk('O', 'paused', 1); run("UPDATE enrollments SET next_step=2 WHERE campaign_id=? AND contact_id=?", x, id('a@w.com')); engine.combine([x, one], one); assert.equal(inside(one)[0], 'a 2 done', 'no emails are left for this person');
   assert.throws(() => engine.combine([one], one), /at least two/); run("INSERT INTO campaigns(id,name,ai_state) VALUES(900,'W','writing')"); assert.throws(() => engine.combine([one, 900], one), /not written yet/); assert.ok(status(one));
+});
+test('opening the hours, or Send now, ends the wait but not a follow-up', async () => {
+  const c = mk('W', 'running'), row = () => get('SELECT * FROM campaigns WHERE id=?', c), nine = new Date(2027, 0, 5, 21).getTime(); run('DELETE FROM enrollments'); run('DELETE FROM messages');
+  put(c, 'a@w.com', 0, 'active', nine + 30 * MIN); put(c, 'b@w.com', 1, 'active', nine + 9e8); run('UPDATE campaigns SET start_hour=9, end_hour=18, next_send_at=? WHERE id=?', nine + 9e7, c); const old = row();
+  assert.equal(engine.opensNow(old, nine), false); run('UPDATE campaigns SET end_hour=24 WHERE id=?', c); assert.equal(engine.opensNow(old, nine), true); assert.equal(engine.opensNow(row(), nine), false, 'already open: the wait stays');
+  await engine.tick(nine); assert.equal(inside(c)[0], 'a 0 active'); engine.releaseWaiting(c); await engine.tick(nine); assert.deepEqual(inside(c), ['a 1 active', 'b 1 active']);
+  run("UPDATE campaigns SET status='paused' WHERE id=?", c); assert.throws(() => engine.releaseWaiting(c), /resume/); assert.equal(engine.opensNow(old, nine), false);
 });

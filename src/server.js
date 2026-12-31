@@ -124,7 +124,7 @@ api.get('/contacts', (req, res) => {
   res.json({ total: get(`SELECT COUNT(*) n FROM contacts ${where}`, ...p).n,
     rows: all(`SELECT id,email,name,company,status,verify FROM contacts ${where} ORDER BY id LIMIT 50 OFFSET ?`, ...p, pageNo * 50),
     lists: all('SELECT list, COUNT(*) n FROM contact_lists GROUP BY list ORDER BY list'),
-    check: reoon.lastCheck(), unchecked: reoon.uncheckedCount(), reoon: !!setting('reoon_key'), goal: setting('import_goal'), auto: setting('auto_approve') === '1' });
+    check: reoon.lastCheck(), unchecked: reoon.uncheckedCount(), reoon: !!setting('reoon_key'), goal: setting('import_goal'), start: setting('import_start') === 'now' ? 'now' : 'wait', auto: setting('auto_approve') === '1' });
 });
 api.post('/contacts/import', (req, res) => {
   if (!req.body.consent) throw new UserError('Please confirm these people are your customers or agreed to hear from you.');
@@ -142,7 +142,9 @@ api.post('/contacts/import', (req, res) => {
   catch (e) { throw new UserError('Could not read that file: ' + e.message); }
   if (!r.rows) throw new UserError('No rows found.');
   const { ids } = r; delete r.ids;
-  if (to) r.joined = engine.addPeople(to.id, ids);
+  const now = req.body.start === 'now';
+  if (write || to) setSetting('import_start', now ? 'now' : 'wait');
+  if (to) r.joined = engine.addPeople(to.id, ids, Date.now(), now ? 0 : undefined);
   if (write) {
     const goal = str(req.body.goal, 3000), who = `FROM contacts k JOIN contact_lists l ON l.contact_id=k.id WHERE l.list=? AND ${ALLOWED}`;
     setSetting('import_goal', goal);
@@ -151,6 +153,7 @@ api.post('/contacts/import', (req, res) => {
     if (r.toEmail) {
       r.campaign = Number(run("INSERT INTO campaigns(name,mailbox_id,list,ai_state,ai_goal,created,auto) VALUES(?,?,?,'writing',?,?,?)", own, get('SELECT id FROM mailboxes ORDER BY id LIMIT 1')?.id ?? null, own,
         goal || 'Introduce our product to these customers and ask if they would like more details.', Date.now(), r.auto = setting('auto_approve') === '1' && req.body.auto !== false ? 1 : 0).lastInsertRowid);
+      if (now) run("UPDATE campaigns SET start_now=1, start_hour=0, end_hour=24, days='0,1,2,3,4,5,6' WHERE id=?", r.campaign);
       ai.writeWaitingCampaigns();
     }
   }
@@ -325,7 +328,9 @@ api.post('/campaigns/:id/plan', (req, res) => {
   if (z <= a) throw new UserError('The end time must be after the start time.');
   if (!days.length) throw new UserError('Choose at least one sending day.');
   run('UPDATE campaigns SET name=?, start_hour=?, end_hour=?, days=?, daily_limit=?, version=version+1 WHERE id=?', oneLine(b.name, 100) || c.name, a, z, days.join(','), int(b.daily_limit, 10, 100, 'Emails per day'), c.id);
-  res.json({ ok: true });
+  const released = engine.opensNow(c); // the owner opened it, so the people in the queue go out too
+  if (released) engine.releaseWaiting(c.id);
+  res.json({ ok: true, released });
 });
 api.post('/campaigns/:id/copy', (req, res) => {
   const c = get('SELECT * FROM campaigns WHERE id=?', req.params.id);
@@ -352,6 +357,7 @@ api.post('/campaigns/:id/start', (req, res) => {
   if (!['draft', 'paused'].includes(c?.status)) throw new UserError('This campaign cannot be started.');
   res.json({ people: engine.startCampaign(Number(req.params.id)) });
 });
+api.post('/campaigns/:id/send-now', (req, res) => { engine.releaseWaiting(Number(req.params.id)); res.json({ ok: true }); });
 api.post('/campaigns/:id/pause', (req, res) => { run("UPDATE campaigns SET status='paused' WHERE id=? AND status='running'", req.params.id); res.json({ ok: true }); });
 api.post('/campaigns/:id/simulate', async (req, res) => res.json({ sent: await engine.simulateDay(Number(req.params.id)) }));
 

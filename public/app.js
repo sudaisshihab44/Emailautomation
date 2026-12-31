@@ -14,6 +14,16 @@ const btn = (act, label, data = {}, cls = '') => `<button type="button" class="$
 const opt = (v, l, cur) => `<option value="${esc(v)}" ${String(v) === String(cur ?? '') ? 'selected' : ''}>${esc(l)}</option>`;
 let toastTimer;
 function toast(m, bad) { const t = $('#toast'); t.textContent = m; t.className = 'show' + (bad ? ' bad' : ''); clearTimeout(toastTimer); toastTimer = setTimeout(() => t.className = '', bad ? 8000 : 4000); }
+// The app's own question box. Some browsers do not show confirm() and answer "Cancel" by themselves.
+function sure(question) {
+  return new Promise(done => {
+    const d = document.createElement('dialog'); d.className = 'sure'; d.setAttribute('aria-labelledby', 'suretext');
+    d.innerHTML = `<p id="suretext">${esc(question)}</p><form method="dialog" class="row"><button value="yes" class="primary">Yes, continue</button><button value="" autofocus>Cancel</button></form>`;
+    d.addEventListener('close', () => { d.remove(); done(d.returnValue === 'yes'); });
+    window.addEventListener('hashchange', () => d.close(''), { once: true });
+    document.body.append(d); d.showModal();
+  });
+}
 let version = '', outdated = false; // outdated: Social Ops was updated while this page was open
 async function api(path, body) {
   const r = await fetch('/api' + path, body === undefined ? {} : { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
@@ -119,12 +129,14 @@ function campState(c) {
   const { at, why } = c.next || {};
   if (!at) return ['Finishing', '', 'Nobody is left to email.'];
   if (c.note) return ['Trying again', 'paused', `The last email did not go out. Next try ${soon(at)}.`];
-  if (why === 'hours') return ['Waiting', 'paused', `Outside its sending hours. The next email goes out ${soon(at)}.`];
+  const next = c.reached ? 'The next email' : 'The first email', hour = h => new Date(2026, 0, 1, h).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
+  if (why === 'safety') return ['Waiting', 'paused', `${next} goes out ${soon(at)}. The 30-minute safety wait gives you time to read or stop it.`];
+  if (why === 'hours') return ['Waiting', 'paused', `${next} goes out ${soon(at)}, because this campaign only sends ${c.start_hour === 0 && c.end_hour === 24 ? 'all day' : `from ${hour(c.start_hour)} to ${c.end_hour === 24 ? 'midnight' : hour(c.end_hour)}`}${c.days.split(',').length === 7 ? '' : ` on ${c.days === '1,2,3,4,5' ? 'Monday to Friday' : c.days.split(',').map(d => new Date(2026, 1, 1 + Number(d)).toLocaleDateString([], { weekday: 'long' })).join(', ')}`} (${zoneName()}).`];
   if (why === 'followup') return ['Waiting for replies', 'active', `The next follow-up goes out ${soon(at)}, only to people who have not replied.`];
   if (why === 'limit') return ['Limit reached', 'paused', `Today's limit is used up. Sending continues ${soon(at)}.`];
-  return ['Sending', 'active', at > Date.now() + 60000 ? `The next email goes out ${soon(at)}.` : 'The next email goes out within a minute.'];
+  return ['Sending', 'active', at > Date.now() + 60000 ? `The next email goes out ${soon(at)}. Emails are spread over the day, so they do not look like spam.` : `${next} goes out within a minute.`];
 }
-const campButtons = c => (c.status === 'running' ? (mode === 'test' ? btn('simulate', 'Simulate one day', { id: c.id }) : '') + btn('pause', 'Pause', { id: c.id }) : '') +
+const campButtons = c => (c.status === 'running' ? (mode === 'test' ? btn('simulate', 'Simulate one day', { id: c.id }) : '') + (c.next?.why === 'safety' ? btn('sendnow', 'Send now', { id: c.id }, 'primary') : '') + btn('pause', 'Pause', { id: c.id }) : '') +
   (c.ai_state ? btn('go', 'Open Drafts', { to: 'drafts' }, 'primary') : ['draft', 'paused'].includes(c.status) ? (c.approved_at ? btn('start', c.status === 'draft' ? 'Start' : 'Resume', { id: c.id }, 'primary') : btn('go', 'Review and approve', { to: 'approve/' + c.id }, 'primary')) : '');
 const campCounts = c => c.status === 'draft' ? '' : `<div class="counts"><span><b>${num(c.reached)}</b> of ${num(c.people)} emailed</span><span><b>${num(c.replied)}</b> replied</span>${c.bounced ? `<span><b>${num(c.bounced)}</b> bounced</span>` : ''}</div>`;
 const campaignRow = c => { const [label, colour, text] = campState(c);
@@ -302,8 +314,9 @@ const views = {
       <div class="grid"><label>CSV file<input type="file" name="file" accept=".csv,.txt,.tsv"></label><label>List name (optional)<input name="list" placeholder="December customers"></label></div>
       <label>Or paste emails, one per line<textarea name="text" rows="3" style="min-height:84px"></textarea></label></fieldset><fieldset><legend><span>2</span>What should they get?</legend>
       <label>Campaign<select name="to" id="importto" required>${pick === '' ? '<option value="">Choose one</option>' : ''}${opt('new', 'New campaign, the AI writes the emails', pick)}${open.map(c => opt(c.id, `Add to: ${campTitle(c)} (${people(c.people)}, ${campState(c)[0].toLowerCase()})`, pick)).join('')}${opt('none', 'No campaign, only save the customers', pick)}</select></label>
-      <p class="soft" id="joinhint" ${Number(pick) ? '' : 'hidden'}>They get the same emails as everyone in that campaign. If it is running, their first email goes out after 30 minutes or later. If not, it waits until you start it.</p>
-      ${r.auto ? `<label class="check" id="autobox" ${pick === 'new' ? '' : 'hidden'}><input type="checkbox" name="auto" checked>Approve and start automatically if the safety checks pass (30 minutes to stop it)</label>` : ''}
+      <p class="soft" id="joinhint" ${Number(pick) ? '' : 'hidden'}>They get the same emails as everyone in that campaign. If it is not running, they wait until you start it.</p>
+      ${r.auto ? `<label class="check" id="autobox" ${pick === 'new' ? '' : 'hidden'}><input type="checkbox" name="auto" checked>Approve and start automatically if the safety checks pass</label>` : ''}
+      <label id="startbox" ${Number(pick) || (pick === 'new' && r.auto) ? '' : 'hidden'}>When should the first email go out?<select name="start">${opt('now', 'Right away, at any hour', r.start)}${opt('wait', 'After 30 minutes, in the sending hours (time to read or stop it)', r.start)}</select></label>
       <label id="goalbox" ${pick === 'new' ? '' : 'hidden'}>What should the emails say?<textarea name="goal" rows="3" style="min-height:80px" placeholder="Offer our titanium cutting board, $79 with free shipping in the USA. Ask if they want details.">${esc(r.goal)}</textarea></label></fieldset><fieldset><legend><span>3</span>Confirm and import</legend>
       <label class="check"><input type="checkbox" name="consent" required>These people are my customers or agreed to get emails from me</label><button class="primary" style="margin-top:14px">Import</button><div id="importresult"></div></fieldset></form></details>
       <section class="card"><div class="head" style="margin:0"><div><h2 style="margin:0">Address check</h2><span class="soft">${ck?.status === 'running' ? `Checking: ${num(ck.checked)} of ${num(ck.total)} done. ${esc(ck.error)}` : `${num(r.unchecked)} active customers not checked yet.${ck?.status === 'failed' ? ' The last check failed: ' + esc(ck.error) : ''}`} Bad addresses are never emailed.</span></div>
@@ -345,7 +358,7 @@ const views = {
     if (!TABS[tab]) tab = 'sending';
     const parts = { sending: `<section class="card"><div class="head" style="margin:0"><div><h2 style="margin:0">Ready for real use?</h2><span class="soft">Checks your mailbox, domain records, backups and tests.</span></div>${btn('ready', 'Run check')}</div><div id="ready"></div></section><section class="card"><h2>Sending mode</h2>${mode === 'live' ? '<div class="note good" style="margin:0">Live mode is on. Running campaigns send real emails. To stop one, press Pause in Campaigns.</div>' : '<p>Test mode is on, so nothing is really sent. Going live clears the test emails and pauses campaigns until you start them.</p>' + btn('mode', 'Go live', { m: 'live' }, 'primary')}</section>
       <form class="card" data-form="timezone"><h2>Time zone</h2><p>Sending hours, daily limits, follow-ups and the calendar use this clock. It is now ${show(Date.now(), { weekday: 'long', hour: 'numeric', minute: '2-digit' })}, ${zoneName()}.</p><div class="row"><select name="zone" aria-label="Time zone" style="width:auto">${opt('', 'Same as the computer it runs on', s.time_zone)}${Object.entries(s.zones || {}).map(([k, v]) => opt(k, v, s.time_zone)).join('')}</select><button>Save time zone</button></div></form>
-      <section class="card"><div class="row"><h2 style="margin:0">Auto-approve</h2><span class="tag ${s.auto_approve ? 'active' : ''}">${s.auto_approve ? 'On' : 'Off'}</span></div><p style="margin-top:10px">${s.auto_approve ? 'Emails the AI writes for an import are approved and started without you, 30 minutes after they are written.' : 'When this is on, emails the AI writes for an import are approved and started without you. Useful when you are busy.'}</p>
+      <section class="card"><div class="row"><h2 style="margin:0">Auto-approve</h2><span class="tag ${s.auto_approve ? 'active' : ''}">${s.auto_approve ? 'On' : 'Off'}</span></div><p style="margin-top:10px">${s.auto_approve ? 'Emails the AI writes for an import are approved and started without you, right away or 30 minutes after they are written.' : 'When this is on, emails the AI writes for an import are approved and started without you. Useful when you are busy.'}</p>
       <p class="soft">They still wait for you in Drafts if a fact is missing, if the AI wrote a number or a promise that is not in your product description, if someone is already in another campaign or got a campaign email in the last 30 days, or if more than 50 addresses are unchecked. Replies to customers always wait for you.</p>${s.auto_approve ? btn('auto', 'Turn off', { on: '' }) : btn('auto', 'Turn on', { on: 1 })}</section>`,
       mailboxes: `<section class="card"><h2>Mailboxes</h2>${boxes.map(b => `<div class="camp head"><div><strong>${esc(b.email)}</strong><div class="soft">Up to ${b.daily_limit} emails a day. Last checked ${when(b.last_sync)}.</div>${b.last_error ? `<div class="note bad">${esc(b.last_error)}</div>` : ''}</div><div class="row"><form class="row" data-form="limit" data-id="${b.id}"><input type="number" name="daily_limit" min="1" max="2000" required value="${b.daily_limit}" aria-label="Most emails per day from ${esc(b.email)}" style="width:92px"><button>Save limit</button></form>${btn('check', 'Test connection', { id: b.id })}${btn('rmbox', 'Remove', { id: b.id, email: b.email }, 'danger')}</div></div>`).join('') || '<p>No mailbox connected yet.</p>'}
       <details ${boxes.length ? '' : 'open'} style="margin-top:14px"><summary><strong>Connect a mailbox</strong></summary><form data-form="mailbox" style="margin-top:14px"><div class="grid">
@@ -414,6 +427,26 @@ async function refreshChat() {
 function openEventForm() { const f = $('.evform'); if (!f) return; f.open = true; f.scrollIntoView({ block: 'nearest' }); $('[name=title]', f).focus(); }
 const goDay = k => { if (location.hash === '#calendar/' + k) reload(); else location.hash = 'calendar/' + k; };
 const findEvent = id => [...Object.values(calData.days).flatMap(d => d.events), ...calData.overdue].find(e => e.id == id);
+// After an import: says what the emails are waiting for, and keeps it up to date while the page is open.
+let watchTimer;
+function whyWaiting(c) {
+  const [label, colour, text] = campState(c), at = c.next?.at;
+  if (c.ai_state === 'writing') return ['Writing the emails', 'paused', `The AI is writing the emails. This can take a minute.${c.ai_error ? ` It is trying again: ${c.ai_error}` : ''}`];
+  if (c.ai_state) return ['Not sent', 'failed', `The emails could not be written: ${c.ai_error}`];
+  if (c.status === 'draft' && !c.approved_at) return ['Not sent yet', 'paused', c.note ? `It was not approved automatically. ${c.note.replace(/^Needs a look\. /, '')}` : 'The emails are written and wait for your approval.'];
+  return [c.status === 'running' && !c.reached && at > Date.now() + 60000 ? 'Not sent yet' : label, colour, (c.reached ? `${num(c.reached)} of ${people(c.people)} emailed. ` : '') + text + (c.note && c.status !== 'done' ? ` Reason: ${c.note.replace(/^Will retry in 15 minutes: /, '')}` : '')];
+}
+async function watchImport(id, last = '') {
+  clearTimeout(watchTimer);
+  const c = await api('/campaigns/' + id).catch(() => null), el = $('#importstatus'); if (!c || !el) return;
+  const [label, colour, text] = whyWaiting(c), to = c.ai_state ? 'drafts' : c.status === 'draft' ? 'approve/' + id : 'details/' + id;
+  if (last !== text) {
+    el.innerHTML = `<div class="why"><span class="tag ${colour}">${esc(label)}</span><p>${esc(text)}</p>${c.ai_state === 'writing' ? '' : btn('go', c.ai_state ? 'Open Drafts' : c.status === 'draft' ? 'Review and approve' : 'Open campaign', { to })}</div>`;
+    if (last) toast(text, colour === 'failed');
+  }
+  watchTimer = setTimeout(() => watchImport(id, text), c.ai_state === 'writing' ? 3000 : c.next?.at < Date.now() + 90000 ? 4000 : 15000);
+}
+
 const actions = {
   calview({ v }) { calView = v; keep('calview', v); reload(); },
   calfilter({ k }) { calHide = calHide.includes(k) ? calHide.filter(x => x !== k) : [...calHide, k]; keep('calhide', calHide); reload(); },
@@ -422,12 +455,13 @@ const actions = {
   addev() { if (editing) { editing = null; $('.evform').outerHTML = eventForm(); } openEventForm(); },
   editev({ id }) { editing = findEvent(id); remind = null; $('.evform').outerHTML = eventForm(); openEventForm(); },
   cancelev() { editing = remind = null; reload(); },
-  async delev({ id }) { if (!confirm('Delete this date?')) return; await api(`/events/${id}/delete`, {}); editing = null; toast('Deleted.'); reload(); },
+  async delev({ id }) { if (!await sure('Delete this date?')) return; await api(`/events/${id}/delete`, {}); editing = null; toast('Deleted.'); reload(); },
   remindme({ email }) { remind = email; editing = null; location.hash = 'calendar/' + addDays(dayAt(Date.now()), 1); },
   openimport() { const d = $('#importbox'); d.open = true; d.scrollIntoView({ block: 'start' }); $('[name=file]', d).focus(); },
   go: d => { location.hash = d.to; }, compose: () => { location.hash = 'compose'; },
   async logout() { await api('/logout', {}); gate(); },
-  async start({ id }) { if (mode === 'live' && !confirm('Start sending real emails to your customers?')) return; const r = await api(`/campaigns/${id}/start`, {}); flyPlane(); toast(`Started. ${num(r.people)} customers to email.`); reload(); },
+  async start({ id }) { if (mode === 'live' && !await sure('Start sending real emails to your customers?')) return; const r = await api(`/campaigns/${id}/start`, {}); flyPlane(); toast(`Started. ${num(r.people)} customers to email.`); reload(); },
+  async sendnow({ id }) { if (mode === 'live' && !await sure('Send without waiting? Real emails start going out now, a few minutes apart.')) return; await api(`/campaigns/${id}/send-now`, {}); flyPlane(); toast('The first email goes out within a minute.'); reload(); },
   async pause({ id }) { await api(`/campaigns/${id}/pause`, {}); toast('Paused.'); reload(); },
   async simulate({ id }) { const r = await api(`/campaigns/${id}/simulate`, {}); toast(r.sent ? `${r.sent} test emails recorded. Nothing was really sent.` : "Today's limit is already used."); reload(); },
   addstep() { $('#steps').insertAdjacentHTML('beforeend', stepHtml({}, $$('.step').length)); },
@@ -440,71 +474,71 @@ const actions = {
   },
   async approve({ id, version }) { await api(`/campaigns/${id}/approve`, { version }); toast('Approved. Press Start when you are ready.'); location.hash = 'details/' + id; },
   async aiwrite() {
-    if (readSteps().some(s => s.subject) && !confirm('Replace the emails below?')) return;
+    if (readSteps().some(s => s.subject) && !await sure('Replace the emails below?')) return;
     toast('Writing. This can take a minute.');
     const r = await api('/ai/campaign', { goal: $('#goal').value });
     if (!$('#steps')) return;
     $('#steps').innerHTML = r.steps.map(stepHtml).join(''); toast('Done. Read each email and change anything you like.');
   },
   async aireply(d, el) {
-    const box = $('textarea', el.closest('form')); if (box.value.trim() && !confirm('Replace what you have written?')) return;
+    const box = $('textarea', el.closest('form')); if (box.value.trim() && !await sure('Replace what you have written?')) return;
     toast('Writing a draft.'); const r = await api('/ai/reply', { thread_id: thread.id }); box.value = r.body; grow(box); toast('Check the facts before you send it.');
   },
   refresh: () => reload(),
   async checkall() {
     const b = await api('/check/balance');
-    if (!confirm(`Send ${num(b.unchecked)} email addresses to Reoon to be checked? You have ${num(b.daily)} daily and ${num(b.instant)} instant credits.`)) return;
+    if (!await sure(`Send ${num(b.unchecked)} email addresses to Reoon to be checked? You have ${num(b.daily)} daily and ${num(b.instant)} instant credits.`)) return;
     await api('/check', {}); toast('Check started. Large lists take a while.'); reload();
   },
-  async override({ id }) { if (!confirm('This address was reported as bad. Email it anyway?')) return; await api(`/contacts/${id}/status`, { status: 'override' }); reload(); },
-  async rmnever({ pattern }) { if (confirm(`Allow emails to ${pattern} again?`)) { await api('/never/remove', { pattern }); reload(); } },
+  async override({ id }) { if (!await sure('This address was reported as bad. Email it anyway?')) return; await api(`/contacts/${id}/status`, { status: 'override' }); reload(); },
+  async rmnever({ pattern }) { if (await sure(`Allow emails to ${pattern} again?`)) { await api('/never/remove', { pattern }); reload(); } },
   async ready() {
     const r = await api('/readiness');
     $('#ready').innerHTML = `<table style="margin-top:12px"><tbody>${r.checks.map(c => `<tr><td><span class="tag ${c.ok ? 'active' : c.ok === null ? 'paused' : 'failed'}">${c.ok ? 'OK' : c.ok === null ? 'Check yourself' : 'To do'}</span></td><td>${esc(c.label)}${c.fix ? `<div class="soft">${esc(c.fix)}</div>` : ''}</td></tr>`).join('')}</tbody></table><p class="soft" style="margin:10px 0 0">Clock on this computer: ${esc(r.time)}, ${esc(r.zone)}. Sending hours use this time.</p>`;
   },
-  async delcust({ id, email }) { if (!confirm(`Delete ${email} and all their messages? This cannot be undone.`)) return; await api(`/contacts/${id}/delete`, {}); reload(); },
-  async dellist({ list }) { if (!confirm(`Delete everyone in "${list}" and all their messages? This cannot be undone.`)) return; const r = await api('/lists/delete', { list }); cust = { q: '', status: '', list: '', page: 0 }; toast(`${num(r.deleted)} customers deleted.`); reload(); },
+  async delcust({ id, email }) { if (!await sure(`Delete ${email} and all their messages? This cannot be undone.`)) return; await api(`/contacts/${id}/delete`, {}); reload(); },
+  async dellist({ list }) { if (!await sure(`Delete everyone in "${list}" and all their messages? This cannot be undone.`)) return; const r = await api('/lists/delete', { list }); cust = { q: '', status: '', list: '', page: 0 }; toast(`${num(r.deleted)} customers deleted.`); reload(); },
   async useai({ provider }) { await api('/ai/use', { provider }); reload(); },
-  async rmkey({ service }) { if (confirm('Remove this key?')) { await api('/keys', { service, key: '' }); reload(); } },
+  async rmkey({ service }) { if (await sure('Remove this key?')) { await api('/keys', { service, key: '' }); reload(); } },
   page({ d }) { cust.page += Number(d); reload(); },
-  async unsub({ id, email }) { if (!confirm(`Stop all emails to ${email}? This cannot be undone here.`)) return; await api(`/contacts/${id}/status`, { status: 'unsubscribed' }); reload(); },
+  async unsub({ id, email }) { if (!await sure(`Stop all emails to ${email}? This cannot be undone here.`)) return; await api(`/contacts/${id}/status`, { status: 'unsubscribed' }); reload(); },
   async react({ id }) { await api(`/contacts/${id}/status`, { status: 'active' }); reload(); },
   async sync() { await api('/sync', {}); toast('Mail checked.'); reload(); },
   async chatsync() { await api('/sync', {}); await refreshChat(); toast('Mail checked.'); },
   async unread({ id }) { await api(`/threads/${id}/read`, { unread: true }); location.hash = 'inbox'; },
   async rewrite({ id }) { await api(`/campaigns/${id}/write`, {}); reload(); },
-  async delcamp({ id }) { if (!confirm('Delete this campaign? Your customers and the messages already sent stay.')) return; await api(`/campaigns/${id}/delete`, {}); toast('Deleted.'); location.hash.startsWith('#details/') ? location.hash = 'campaigns' : reload(); },
+  async delcamp({ id }) { if (!await sure('Delete this campaign? Your customers and the messages already sent stay.')) return; await api(`/campaigns/${id}/delete`, {}); toast('Deleted.'); location.hash.startsWith('#details/') ? location.hash = 'campaigns' : reload(); },
   pick({ on }) { picking = !!on; picked = new Set(); reload(); scrollTo(0, 0); },
   async combine() {
     const keep = Number($('#keepcamp').value), all = campList.filter(c => picked.has(c.id)), c = all.find(c => c.id === keep);
     const goes = c.status === 'running' && all.every(x => ['running', 'done'].includes(x.status));
-    if (!confirm(`Put these ${all.length} campaigns into "${campTitle(c)}"? This cannot be undone. ${goes ? 'It keeps running.' : 'Nothing is sent until you start or resume it.'}`)) return;
+    if (!await sure(`Put these ${all.length} campaigns into "${campTitle(c)}"? This cannot be undone. ${goes ? 'It keeps running.' : 'Nothing is sent until you start or resume it.'}`)) return;
     const r = await api('/campaigns/combine', { ids: all.map(x => x.id), keep }); picking = false; picked = new Set();
     toast({ running: 'Combined. It keeps running.', paused: 'Combined and paused. Press Resume when you are ready.', draft: 'Combined. Review and approve it next.' }[r.status] || 'Combined.'); location.hash = 'details/' + keep;
   },
   async pausepicked() { for (const c of campList) if (picked.has(c.id) && c.status === 'running') await api(`/campaigns/${c.id}/pause`, {}); toast('Paused.'); reload(); },
   async delpicked() {
     const on = campList.filter(c => picked.has(c.id));
-    if (!confirm(`Delete ${count(on.length, 'campaign', 'campaigns')}? No more emails are sent from them. Your customers and the messages already sent stay.`)) return;
+    if (!await sure(`Delete ${count(on.length, 'campaign', 'campaigns')}? No more emails are sent from them. Your customers and the messages already sent stay.`)) return;
     for (const c of on) { if (c.status === 'running') await api(`/campaigns/${c.id}/pause`, {}); await api(`/campaigns/${c.id}/delete`, {}); }
     picking = false; picked = new Set(); toast('Deleted.'); reload();
   },
   addpeople({ id }) { importTo = id; location.hash = 'customers'; },
   async copycamp({ id }) { const r = await api(`/campaigns/${id}/copy`, {}); toast('Copied. Choose who gets it, then save.'); location.hash = 'campaign/' + r.id; },
   anytime(d, el) { const f = el.closest('form'); f.start_hour.value = 0; f.end_hour.value = 24; $$('[name=days]', f).forEach(x => { x.checked = true; }); toast('Press Save times to apply this.'); },
-  async deldraft({ id }) { if (!confirm('Delete this draft?')) return; await api(`/drafts/${id}/delete`, {}); reload(); },
+  async deldraft({ id }) { if (!await sure('Delete this draft?')) return; await api(`/drafts/${id}/delete`, {}); reload(); },
   async savedraft(d, el) { const f = el.closest('form'), reply = f.dataset.form === 'reply', r = await api('/drafts', { ...formData(f), id: f.dataset.draft, ...(reply ? { thread_id: thread.id, to: thread.email, subject: 'Re: ' + thread.subject.replace(/^re:\s*/i, '') } : {}) }); f.dataset.draft = r.id; toast('Draft saved.'); badges(); },
   async approveall({ ids }) {
     const n = ids.split(',').length;
-    if (!confirm(`Approve and start these ${n} campaigns without reading them? In live mode, real emails go out after 30 minutes. Any that fail the safety checks stay here.`)) return;
+    if (!await sure(`Approve and start these ${n} campaigns without reading them? In live mode, real emails go out after 30 minutes. Any that fail the safety checks stay here.`)) return;
     const r = await api('/campaigns/approve-all', { ids: ids.split(',') }); reload();
     if (r.started) flyPlane();
     toast([r.started && `${num(r.started)} started. The first emails go out in 30 minutes or later.`, r.held && `${num(r.held)} held back. See the reason below.`].filter(Boolean).join(' ') || 'Nothing to approve.');
   },
-  async auto({ on }) { if (on && !confirm('Turn on auto-approve? In live mode, AI-written emails for new imports will be sent to customers without you reading them first.')) return; await api('/auto', { on: !!on }); toast(on ? 'Auto-approve is on for new imports.' : 'Auto-approve is off.'); reload(); },
-  async mode({ m }) { if (m === 'live' && !confirm('Go live? Campaigns you start after this will send real emails.')) return; await api('/mode', { mode: m }); reload(); },
+  async auto({ on }) { if (on && !await sure('Turn on auto-approve? In live mode, AI-written emails for new imports will be sent to customers without you reading them first.')) return; await api('/auto', { on: !!on }); toast(on ? 'Auto-approve is on for new imports.' : 'Auto-approve is off.'); reload(); },
+  async mode({ m }) { if (m === 'live' && !await sure('Go live? Campaigns you start after this will send real emails.')) return; await api('/mode', { mode: m }); reload(); },
   async check({ id }) { await api(`/mailboxes/${id}/check`, {}); toast('Sending and reading both work.'); },
-  async rmbox({ id, email }) { if (confirm(`Remove ${email}? Your conversations stay.`)) { await api(`/mailboxes/${id}/remove`, {}); reload(); } },
+  async rmbox({ id, email }) { if (await sure(`Remove ${email}? Your conversations stay.`)) { await api(`/mailboxes/${id}/remove`, {}); reload(); } },
 };
 const forms = {
   async login(f) { await api('/login', formData(f)); shell(); },
@@ -513,12 +547,13 @@ const forms = {
     if (file && /\.xlsx?$/i.test(file.name)) throw new Error('Please save the Excel file as CSV first.');
     if (file && !/\.(csv|txt|tsv)$/i.test(file.name)) throw new Error('Choose a CSV file.');
     if (file && file.size > 10e6) throw new Error('This file is over 10 MB. Split it into smaller files.');
-    const r = await api('/contacts/import', { text: file ? await file.text() : f.text.value, list: f.list.value, consent: f.consent.checked, write: f.to.value === 'new', add_to: Number(f.to.value) || '', goal: f.goal.value, auto: !!f.auto?.checked });
-    importTo = ''; await route(); $('#importbox').open = true; const j = r.joined;
+    const r = await api('/contacts/import', { text: file ? await file.text() : f.text.value, list: f.list.value, consent: f.consent.checked, write: f.to.value === 'new', add_to: Number(f.to.value) || '', goal: f.goal.value, start: f.start.value, auto: !!f.auto?.checked });
+    const joinTo = Number(f.to.value) || 0, startNow = f.start.value === 'now'; importTo = ''; await route(); $('#importbox').open = true; const j = r.joined;
     $('#importresult').innerHTML = `<div class="note good" style="margin:14px 0 0">${num(r.added)} added, ${num(r.updated)} already here and updated, ${num(r.duplicates)} repeated in the file, ${num(r.invalid)} not valid${r.invalid ? ` (for example ${r.invalidExamples.map(esc).join(', ')})` : ''}.</div>` +
-      (j ? `<div class="note" style="margin:10px 0 0">${count(j.added, 'person', 'people')} added to the campaign.${j.added ? { running: ' Their first email goes out after 30 minutes or later.', paused: ' It is paused. Press Resume when you are ready.', draft: ' It still needs to be approved and started.' }[j.status] || '' : ''}${j.already ? ` ${num(j.already)} already in it.` : ''}${j.busy ? ` ${num(j.busy)} left out, because they are in another campaign or got a campaign email in the last 30 days.` : ''}${j.blocked ? ` ${num(j.blocked)} left out, because they cannot be emailed.` : ''} <a href="#campaigns">Open Campaigns</a></div>` : '') + (r.campaign ? `<div class="note" style="margin:10px 0 0">The AI is writing emails for ${num(r.toEmail)} ${r.toEmail === 1 ? 'person' : 'people'}. ${r.auto ? 'If the safety checks pass, sending starts 30 minutes after they are written. Otherwise they wait in Drafts.' : 'Nothing is sent until you approve and press Start.'}${r.emailedBefore ? ` ${num(r.emailedBefore)} of them already got an email from you before.` : ''} <a href="#drafts">Open Drafts</a></div>` : r.toEmail === 0 ? '<div class="note bad" style="margin:10px 0 0">No emails were written, because nobody in this file can be emailed.</div>' : '');
+      (j ? `<div class="note" style="margin:10px 0 0">${count(j.added, 'person', 'people')} added to the campaign.${j.added ? { running: startNow ? '' : ' Their first email goes out after 30 minutes or later, so you have time to stop it.', paused: ' It is paused. Press Resume when you are ready.', draft: ' It still needs to be approved and started.' }[j.status] || '' : ''}${j.already ? ` ${num(j.already)} already in it.` : ''}${j.busy ? ` ${num(j.busy)} left out, because they are in another campaign or got a campaign email in the last 30 days.` : ''}${j.blocked ? ` ${num(j.blocked)} left out, because they cannot be emailed.` : ''} <a href="#campaigns">Open Campaigns</a></div>` : '') + (r.campaign ? (r.emailedBefore ? `<div class="note" style="margin:10px 0 0">${num(r.emailedBefore)} of ${people(r.toEmail)} already got an email from you before.</div>` : '') : r.toEmail === 0 ? '<div class="note bad" style="margin:10px 0 0">No emails were written, because nobody in this file can be emailed.</div>' : '') + '<div id="importstatus" role="status"></div>';
+    if (r.campaign || j?.added) watchImport(r.campaign || joinTo);
   },
-  async plan(f) { await api(`/campaigns/${f.dataset.id}/plan`, { ...formData(f), days: $$('[name=days]:checked', f).map(x => x.value) }); toast('Times saved.'); reload(); },
+  async plan(f) { const r = await api(`/campaigns/${f.dataset.id}/plan`, { ...formData(f), days: $$('[name=days]:checked', f).map(x => x.value) }); toast(r.released ? 'Times saved. The people who were waiting are emailed now, a few minutes apart.' : 'Times saved.'); reload(); },
   custsearch(f) { cust = { ...formData(f), page: 0 }; reload(); },
   inboxsearch(f) { inboxQ = f.q.value; reload(); },
   async campaign(f) { const d = formData(f), r = await api('/campaigns', { ...d, id: f.dataset.id, ramp: f.ramp.checked, days: $$('[name=days]:checked', f).map(x => x.value), steps: readSteps() }); toast('Campaign saved.'); location.hash = 'approve/' + r.id; },
@@ -543,7 +578,7 @@ document.addEventListener('change', e => {
   if ((x.id === 'rfrom' || x.id === 'rto') && isDay(x.value)) { const p = period(); p[x.id.slice(1)] = x.value; if (p.from <= p.to) { keep('range', p); say(showActivity()); } else toast('The first date must be before the last date.', true); }
   if (x.id === 'caljump' && isDay(x.value)) goDay(x.value);
   if (x.dataset.done) say(api(`/events/${x.dataset.done}/done`, { done: x.checked }).then(reload));
-  if (x.id === 'importto') { $('#goalbox').hidden = x.value !== 'new'; $('#joinhint').hidden = !Number(x.value); const a = $('#autobox'); if (a) a.hidden = x.value !== 'new'; }
+  if (x.id === 'importto') { $('#goalbox').hidden = x.value !== 'new'; $('#joinhint').hidden = !Number(x.value); const a = $('#autobox'); if (a) a.hidden = x.value !== 'new'; $('#startbox').hidden = !(Number(x.value) || (x.value === 'new' && a)); }
   if (x.dataset.pick) { picked[x.checked ? 'add' : 'delete'](Number(x.dataset.pick)); $('#pickbar').innerHTML = pickBar(); }
   if (e.target.id === 'ifilter') { inboxFilter = e.target.value; reload(); }
   if (e.target.id === 'provider') { const g = e.target.value === 'gmail'; $('#servers').hidden = g; $('#gmailhelp').hidden = !g; $('#pwlabel').textContent = g ? 'Gmail app password' : 'Mailbox password'; }
