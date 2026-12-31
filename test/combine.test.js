@@ -1,0 +1,40 @@
+import './helpers.js';
+import test from 'node:test'; import assert from 'node:assert/strict';
+const { run, get, all, setSetting } = await import('../src/db.js'), { importContacts } = await import('../src/contacts.js'), engine = await import('../src/engine.js');
+const MIN = 60000, at = new Date(2027, 0, 5, 12).getTime(), id = e => get('SELECT id FROM contacts WHERE email=?', e).id;
+const mk = (list, status = 'paused', steps = 3) => { const c = Number(run("INSERT INTO campaigns(name,list,status,approved_at,start_hour,end_hour,days) VALUES(?,?,?,1,0,24,'0,1,2,3,4,5,6')", 'C ' + list, list, status).lastInsertRowid);
+  for (let i = 0; i < steps; i++) run('INSERT INTO steps VALUES(?,?,?,?,?)', c, i, i ? 4 : 0, i ? '' : 'Hi', `${list} mail ${i}`); return c; };
+const put = (c, email, step = 0, status = 'active', due = 0) => Number(run('INSERT INTO enrollments(campaign_id,contact_id,next_step,status,due_at) VALUES(?,?,?,?,?)', c, id(email), step, status, due).lastInsertRowid);
+const inside = c => all('SELECT k.email, e.next_step s, e.status t FROM enrollments e JOIN contacts k ON k.id=e.contact_id WHERE e.campaign_id=? ORDER BY k.email', c).map(x => `${x.email[0]} ${x.s} ${x.t}`);
+const status = c => get('SELECT status s FROM campaigns WHERE id=?', c)?.s;
+importContacts('email\n' + 'abcdefghij'.split('').map(x => x + '@w.com').join('\n'));
+
+test('adding people: same emails, a 30 minute wait, nobody twice', async () => {
+  const c = mk('A', 'running'), other = mk('B'); put(c, 'a@w.com'); put(other, 'b@w.com'); run("UPDATE contacts SET status='unsubscribed' WHERE email='c@w.com'");
+  assert.deepEqual(engine.addPeople(c, ['a', 'b', 'c', 'd', 'd'].map(x => id(x + '@w.com')), at), { added: 1, already: 1, busy: 1, blocked: 1, status: 'running' });
+  assert.deepEqual(inside(c), ['a 0 active', 'd 0 active']);
+  await engine.tick(at + MIN); await engine.tick(at + 29 * MIN); assert.deepEqual(inside(c), ['a 1 active', 'd 0 active']);
+  run('UPDATE campaigns SET next_send_at=0'); assert.equal(engine.nextSend(get('SELECT * FROM campaigns WHERE id=?', c), at + 2 * MIN).why, 'pace', 'a first email is not called a follow-up');
+  await engine.tick(at + 31 * MIN); assert.deepEqual(inside(c), ['a 1 active', 'd 1 active']); assert.equal(get("SELECT body b FROM messages ORDER BY id DESC LIMIT 1").b.startsWith('A mail 0'), true);
+  const done = mk('D', 'done'); assert.equal(engine.addPeople(done, [id('e@w.com')], at).status, 'paused', 'a finished one waits for Resume');
+  run('DELETE FROM campaigns'); run('DELETE FROM messages');
+});
+test('combining keeps progress, and nobody gets the first email twice', async () => {
+  const x = mk('X', 'running'), y = mk('Y', 'running'), z = mk('Z', 'done');
+  put(x, 'a@w.com'); put(x, 'b@w.com', 1, 'active', at + 9e8); const ya = put(y, 'a@w.com', 1, 'active', at + 9e8); put(y, 'd@w.com'); put(y, 'e@w.com', 1, 'replied'); put(x, 'e@w.com'); put(z, 'f@w.com', 3, 'done');
+  const t = Number(run('INSERT INTO threads(contact_id,subject) VALUES(?,?)', id('a@w.com'), 'Hi').lastInsertRowid); run('UPDATE enrollments SET thread_id=? WHERE id=?', t, ya);
+  run("INSERT INTO messages(thread_id,campaign_id,enrollment_id,step,direction,status,body,at) VALUES(?,?,?,0,'out','sent','m',?)", t, y, ya, at); run('UPDATE campaigns SET next_send_at=? WHERE id=?', at + 20 * MIN, y);
+  assert.deepEqual(engine.combine([x, y, z], x), { status: 'running' });
+  assert.deepEqual(inside(x), ['a 1 active', 'b 1 active', 'd 0 active', 'e 1 replied', 'f 3 done']); assert.deepEqual([status(y), status(z)], [undefined, undefined]);
+  const e = get('SELECT * FROM enrollments WHERE campaign_id=? AND contact_id=?', x, id('a@w.com')), m = get("SELECT * FROM messages WHERE body='m'"); assert.deepEqual([e.thread_id, m.campaign_id, m.enrollment_id], [t, x, e.id]);
+  await engine.tick(at + 19 * MIN); assert.equal(inside(x)[2], 'd 0 active', 'the wait is kept'); await engine.tick(at + 21 * MIN); assert.equal(inside(x)[2], 'd 1 active');
+  run('DELETE FROM campaigns'); run('DELETE FROM messages');
+});
+test('a paused campaign never starts by being combined, and drafts work too', () => {
+  const x = mk('X', 'running'), y = mk('Y'); put(x, 'a@w.com'); put(y, 'b@w.com'); assert.equal(engine.combine([x, y], x).status, 'paused');
+  importContacts('email\ng@w.com', 'DR'); importContacts('email\nh@w.com', 'DS'); const d = mk('DR', 'draft'), s = mk('DS', 'draft');
+  assert.throws(() => engine.combine([x, d], d), /already started/); assert.equal(engine.combine([d, s], d).status, 'draft'); assert.equal(get('SELECT approved_at a FROM campaigns WHERE id=?', d).a, null);
+  assert.deepEqual(engine.addPeople(d, [id('i@w.com'), id('g@w.com')]).added, 1); assert.equal(engine.combine([x, d], x).status, 'paused'); assert.deepEqual(inside(x).map(v => v[0]), ['a', 'b', 'g', 'h', 'i']);
+  const short = mk('S', 'paused', 1); put(short, 'j@w.com'); engine.combine([x, short], x); const one = mk('O', 'paused', 1); run("UPDATE enrollments SET next_step=2 WHERE campaign_id=? AND contact_id=?", x, id('a@w.com')); engine.combine([x, one], one); assert.equal(inside(one)[0], 'a 2 done', 'no emails are left for this person');
+  assert.throws(() => engine.combine([one], one), /at least two/); run("INSERT INTO campaigns(id,name,ai_state) VALUES(900,'W','writing')"); assert.throws(() => engine.combine([one, 900], one), /not written yet/); assert.ok(status(one));
+});

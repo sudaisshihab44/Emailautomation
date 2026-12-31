@@ -77,7 +77,7 @@ const ACTIONS = {
   '/contacts/import': r => ['Imported customers', txt(r.body.list)], '/contacts/:id/delete': r => ['Deleted a customer', person(r)], '/lists/delete': r => ['Deleted all customers in a list', txt(r.body.list)],
   '/contacts/:id/status': r => [{ unsubscribed: 'Unsubscribed a customer', active: 'Allowed a customer again', override: 'Accepted an address' }[txt(r.body.status)], person(r)],
   '/check': () => ['Started an address check'], '/never': r => ['Added to never-email', txt(r.body.text)], '/never/remove': r => ['Removed from never-email', txt(r.body.pattern)],
-  '/campaigns': r => ['Saved a campaign', txt(r.body.name)], '/campaigns/approve-all': () => ['Approved campaigns together'], '/campaigns/:id/approve': r => ['Approved a campaign', camp(r)], '/campaigns/:id/start': r => ['Started a campaign', camp(r)],
+  '/campaigns': r => ['Saved a campaign', txt(r.body.name)], '/campaigns/approve-all': () => ['Approved campaigns together'], '/campaigns/combine': r => ['Combined campaigns into one', camp({ params: { id: Number(r.body.keep) || 0 } })], '/campaigns/:id/approve': r => ['Approved a campaign', camp(r)], '/campaigns/:id/start': r => ['Started a campaign', camp(r)],
   '/campaigns/:id/pause': r => ['Paused a campaign', camp(r)], '/campaigns/:id/plan': r => ['Changed campaign times', camp(r)], '/campaigns/:id/delete': r => ['Deleted a campaign', camp(r)],
   '/send': r => ['Sent an email by hand', txt(r.body.to) || get('SELECT k.email FROM threads t JOIN contacts k ON k.id=t.contact_id WHERE t.id=?', r.body.thread_id ?? null)?.email],
 };

@@ -42,9 +42,10 @@ export function inWindow(c, now) {
 
 /** When a running campaign sends next, and what it is waiting for: '' (nothing), 'hours', 'followup', 'limit' or 'pace'. */
 export function nextSend(c, now = Date.now()) {
-  const due = get(`SELECT MIN(e.due_at) d FROM enrollments e JOIN contacts k ON k.id=e.contact_id WHERE e.campaign_id=? AND e.status='active' AND ${ALLOWED}`, c.id).d;
-  if (due === null) return { at: null, why: '' };
-  let at = Math.max(now, due, c.next_send_at), why = due > now && due >= c.next_send_at ? 'followup' : c.next_send_at > now ? 'pace' : '';
+  const first = get(`SELECT e.due_at d, e.next_step s FROM enrollments e JOIN contacts k ON k.id=e.contact_id WHERE e.campaign_id=? AND e.status='active' AND ${ALLOWED} ORDER BY e.due_at, e.next_step LIMIT 1`, c.id);
+  if (!first) return { at: null, why: '' };
+  const due = first.d;
+  let at = Math.max(now, due, c.next_send_at), why = first.s && due > now && due >= c.next_send_at ? 'followup' : Math.max(due, c.next_send_at) > now ? 'pace' : '';
   if (startOfDay(at) === startOfDay(now) && !allowance(c, now)) { at = new Date(now).setHours(24, 0, 0, 0); why = 'limit'; }
   for (let i = 0; i < 9 && !inWindow(c, at); i++) { // move to today's opening time, or else to the next day
     const open = new Date(at).setHours(c.start_hour, 0, 0, 0);
@@ -301,6 +302,70 @@ export function approveAll(ids) {
     if (c) out[startIfSafe(c) ? 'started' : 'held']++;
   }
   return out;
+}
+
+/** A campaign that can take more people. */
+export function openCampaign(id) {
+  const c = get('SELECT * FROM campaigns WHERE id=?', id);
+  if (!c) throw new UserError('Campaign not found.');
+  if (c.ai_state) throw new UserError('The emails of this campaign are not written yet. Please wait a moment.');
+  return c;
+}
+/** Adds people to a campaign, so they get the same emails. Anyone it would be too much for is left out. */
+export function addPeople(id, ids, now = Date.now()) {
+  const c = openCampaign(id), out = { added: 0, already: 0, busy: 0, blocked: 0 };
+  tx(() => {
+    for (const k of new Set(ids)) {
+      const p = get(`SELECT k.id, k.email, (${ALLOWED}) ok FROM contacts k WHERE k.id=?`, k);
+      if (!p?.ok || (isLive() && FAKE.test(p.email))) { out.blocked++; continue; }
+      if (c.status === 'draft' ? !c.list || get('SELECT 1 x FROM contact_lists WHERE contact_id=? AND list=?', k, c.list) : get('SELECT 1 x FROM enrollments WHERE campaign_id=? AND contact_id=?', id, k)) { out.already++; continue; }
+      if (get(`SELECT 1 x FROM enrollments e JOIN campaigns o ON o.id=e.campaign_id WHERE e.contact_id=? AND e.status='active' AND o.status IN ('running','paused')
+        UNION SELECT 1 FROM messages m JOIN threads t ON t.id=m.thread_id WHERE t.contact_id=? AND m.campaign_id IS NOT NULL AND m.status IN ${COUNTED} AND m.at>?`, k, k, now - 30 * DAY)) { out.busy++; continue; }
+      if (c.status === 'draft') run('INSERT INTO contact_lists VALUES(?,?)', k, c.list);
+      else run('INSERT INTO enrollments(campaign_id,contact_id,due_at) VALUES(?,?,?)', id, k, now + AUTO_DELAY);
+      out.added++;
+    }
+    // A finished campaign waits for the owner to press Resume.
+    if (out.added && c.status === 'done') run("UPDATE campaigns SET status='paused', next_send_at=0, note='' WHERE id=?", id);
+  });
+  return { ...out, status: get('SELECT status s FROM campaigns WHERE id=?', id).s };
+}
+
+/** Puts the people of several campaigns into one. They keep their progress, get its emails from now on, and nobody is in it twice. */
+export function combine(ids, keep) {
+  if (busy) throw new UserError('An email is being sent. Please try again in a moment.');
+  const k = openCampaign(keep), others = [...new Set(ids)].filter(id => id !== keep).map(openCampaign);
+  if (!others.length) throw new UserError('Choose at least two campaigns.');
+  if ([k, ...others].some(c => c.status === 'draft' && !c.list)) throw new UserError('A draft for all customers cannot be combined with other campaigns.');
+  if (k.status === 'draft' && others.some(c => c.status !== 'draft')) throw new UserError('Use the emails of a campaign that has already started, not of a draft.');
+  const steps = get('SELECT COUNT(*) n FROM steps WHERE campaign_id=?', keep).n;
+  if (!steps) throw new UserError('This campaign has no emails yet.');
+  return tx(() => {
+    for (const c of others) {
+      if (k.status === 'draft') run('INSERT OR IGNORE INTO contact_lists SELECT contact_id, ? FROM contact_lists WHERE list=?', k.list, c.list);
+      else if (c.status === 'draft') run(`INSERT OR IGNORE INTO enrollments(campaign_id,contact_id) SELECT ?, k.id FROM contacts k JOIN contact_lists l ON l.contact_id=k.id WHERE l.list=? AND ${ALLOWED}`, keep, c.list);
+      for (const e of all('SELECT * FROM enrollments WHERE campaign_id=?', c.id)) {
+        const same = get('SELECT * FROM enrollments WHERE campaign_id=? AND contact_id=?', keep, e.contact_id);
+        if (!same) run('UPDATE enrollments SET campaign_id=? WHERE id=?', keep, e.id);
+        else {
+          const far = e.next_step > same.next_step ? e : same, ended = ['replied', 'stopped', 'done'].find(s => s === e.status || s === same.status);
+          run('UPDATE enrollments SET thread_id=?, next_step=?, due_at=?, status=? WHERE id=?', far.thread_id, far.next_step, Math.max(e.due_at, same.due_at), ended || 'active', same.id);
+          run('UPDATE messages SET enrollment_id=? WHERE enrollment_id=?', same.id, e.id);
+          run('DELETE FROM enrollments WHERE id=?', e.id);
+        }
+      }
+      run('UPDATE messages SET campaign_id=? WHERE campaign_id=?', keep, c.id);
+      run('DELETE FROM campaigns WHERE id=?', c.id);
+    }
+    if (k.status === 'draft') { run("UPDATE campaigns SET approved_at=NULL, auto=0, note='', version=version+1 WHERE id=?", keep); return { status: 'draft' }; }
+    run("UPDATE enrollments SET status='done', due_at=0 WHERE campaign_id=? AND status='active' AND next_step>=?", keep, steps);
+    // It keeps running only if all of them were: people from a paused campaign must not get emails by surprise.
+    const active = get("SELECT COUNT(*) n FROM enrollments WHERE campaign_id=? AND status='active'", keep).n, still = [k, ...others].every(c => c.status === 'running' || c.status === 'done') && k.status === 'running';
+    const status = !active ? 'done' : still ? 'running' : 'paused';
+    // The latest start time counts, so the 30 minutes after an automatic approval are kept.
+    run('UPDATE campaigns SET status=?, next_send_at=?, version=version+1 WHERE id=?', status, Math.max(...[k, ...others].map(c => c.next_send_at)), keep);
+    return { status };
+  });
 }
 
 /** Changing mode pauses everything, and going live discards test sends so those customers get the real email. */

@@ -97,3 +97,11 @@ test('campaign times, copy, people and delete', async () => {
   const y = await c((await call(`/api/campaigns/${id}/copy`, {})).j.id); assert.deepEqual([y.status, y.approved_at, y.steps.length], ['draft', null, 2]);
   await call(`/api/campaigns/${id}/pause`, {}); assert.equal((await call(`/api/campaigns/${id}/delete`, {})).s, 200); assert.equal((await call('/api/contacts?list=Z')).j.total, 1);
 });
+test('import into an existing campaign, then combine', async () => {
+  const c = { list: 'J1', daily_limit: 100, start_hour: 9, end_hour: 18, days: [1], steps: [{ subject: 'Hi', body: 'B' }] }, imp = (text, x) => call('/api/contacts/import', { text, consent: true, ...x });
+  await imp('email\nj1@w.com', { list: 'J1' }); const id = (await call('/api/campaigns', { ...c, name: 'J' })).j.id;
+  const r = await imp('email\nj2@w.com\nj1@w.com', { add_to: id }); assert.deepEqual(r.j.joined, { added: 1, already: 1, busy: 0, blocked: 0, status: 'draft' }); assert.equal(r.j.ids, undefined);
+  assert.equal((await call('/api/campaigns/' + id)).j.people, 2); assert.equal((await imp('email\nj3@w.com', { add_to: 99999 })).s, 400); assert.equal((await call('/api/contacts?q=j3@w.com')).j.total, 0, 'nothing is imported when the campaign is wrong');
+  await imp('email\nj4@w.com', { list: 'J2' }); const two = (await call('/api/campaigns', { ...c, name: 'K', list: 'J2' })).j.id;
+  assert.equal((await call('/api/campaigns/combine', { ids: [id, two], keep: id })).j.status, 'draft'); assert.equal((await call('/api/campaigns/' + id)).j.people, 3); assert.equal((await call('/api/campaigns/' + two)).s, 400);
+});

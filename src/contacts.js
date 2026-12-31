@@ -45,7 +45,7 @@ export function parseContacts(text) {
 }
 
 export function importContacts(text, list = '') {
-  const out = { rows: 0, added: 0, updated: 0, duplicates: 0, invalid: 0, invalidExamples: [] };
+  const out = { rows: 0, added: 0, updated: 0, duplicates: 0, invalid: 0, invalidExamples: [], ids: [] };
   const seen = new Set();
   tx(() => {
     for (const c of parseContacts(text)) {
@@ -60,6 +60,7 @@ export function importContacts(text, list = '') {
           JSON.stringify({ ...JSON.parse(row.fields), ...c.fields }), row.id);
         out.updated++;
       } else { row = addContact(c); out.added++; }
+      out.ids.push(row.id);
       for (const l of [].concat(list)) if (l) run('INSERT OR IGNORE INTO contact_lists VALUES(?,?)', row.id, l);
     }
   });

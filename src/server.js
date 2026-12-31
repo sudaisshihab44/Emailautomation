@@ -137,9 +137,12 @@ api.post('/contacts/import', (req, res) => {
     own = `${base}, ${day}`;
     for (let i = 2; taken(own); i++) own = `${base}, ${day} (${i})`;
   }
+  const to = !write && req.body.add_to ? engine.openCampaign(Number(req.body.add_to)) : null; // checked before anything is imported
   let r; try { r = importContacts(plain(req.body.text), [...new Set([list, own])]); }
   catch (e) { throw new UserError('Could not read that file: ' + e.message); }
   if (!r.rows) throw new UserError('No rows found.');
+  const { ids } = r; delete r.ids;
+  if (to) r.joined = engine.addPeople(to.id, ids);
   if (write) {
     const goal = str(req.body.goal, 3000), who = `FROM contacts k JOIN contact_lists l ON l.contact_id=k.id WHERE l.list=? AND ${ALLOWED}`;
     setSetting('import_goal', goal);
@@ -339,6 +342,7 @@ api.post('/campaigns/:id/write', (req, res) => {
   if (!run("UPDATE campaigns SET ai_state='writing', ai_error='' WHERE id=? AND status='draft' AND ai_state='failed'", req.params.id).changes) throw new UserError('This campaign does not need writing.');
   ai.writeWaitingCampaigns(); res.json({ ok: true });
 });
+api.post('/campaigns/combine', (req, res) => res.json(engine.combine([].concat(req.body.ids || []).map(number).filter(Number.isInteger).slice(0, 200), number(req.body.keep))));
 api.post('/campaigns/:id/delete', (req, res) => { // its emails and progress go with it; customers and sent messages stay
   if (!run("DELETE FROM campaigns WHERE id=? AND status<>'running'", req.params.id).changes) throw new UserError('Pause this campaign before deleting it.');
   res.json({ ok: true });

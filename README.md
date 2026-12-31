@@ -31,6 +31,7 @@ Add keys in Settings. They are stored encrypted. Each client should use their ow
 
 - A campaign sends 10 to 100 emails a day. Follow-ups count too.
 - The sending hours are the night pause. They use the time zone chosen in Settings, Sending, and follow summer and winter clock changes.
+- Importing people asks which campaign they go into: a new one, or one you already have. **Campaigns > Combine or delete** puts several campaigns into one; everyone keeps their progress.
 - The never-email list in Settings blocks single addresses or whole domains, in campaigns and in emails written by hand.
 - **Export CSV** in Customers saves the whole list with status and check results.
 - **Export replies** in Inbox saves everyone who replied, with their last message and the whole conversation.

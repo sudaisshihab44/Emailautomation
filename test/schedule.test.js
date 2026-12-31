@@ -54,7 +54,7 @@ test('next sending time is worked out correctly', () => {
   run("INSERT INTO enrollments(campaign_id,contact_id) SELECT 77,id FROM contacts WHERE email='next@x.com'");
   const at = (...d) => new Date(2027, 0, ...d).getTime(), n = t => { const r = engine.nextSend(get('SELECT * FROM campaigns WHERE id=77'), t); return [r.why, r.at]; }; // 4 Jan 2027 is a Monday
   assert.deepEqual(n(at(4, 10)), ['', at(4, 10)]); assert.deepEqual(n(at(4, 7)), ['hours', at(4, 9)]); assert.deepEqual(n(at(4, 21)), ['hours', at(5, 9)]); assert.deepEqual(n(at(8, 20)), ['hours', at(11, 9)]);
-  run('UPDATE enrollments SET due_at=? WHERE campaign_id=77', at(9, 10)); assert.deepEqual(n(at(5, 10)), ['followup', at(11, 9)]);
-  run('UPDATE enrollments SET due_at=0 WHERE campaign_id=77'); run('UPDATE campaigns SET next_send_at=? WHERE id=77', at(4, 10, 30)); assert.deepEqual(n(at(4, 10)), ['pace', at(4, 10, 30)]);
+  run('UPDATE enrollments SET next_step=1, due_at=? WHERE campaign_id=77', at(9, 10)); assert.deepEqual(n(at(5, 10)), ['followup', at(11, 9)]);
+  run('UPDATE enrollments SET next_step=0, due_at=0 WHERE campaign_id=77'); run('UPDATE campaigns SET next_send_at=? WHERE id=77', at(4, 10, 30)); assert.deepEqual(n(at(4, 10)), ['pace', at(4, 10, 30)]);
   run("UPDATE contacts SET status='unsubscribed' WHERE email='next@x.com'"); assert.equal(n(at(4, 10))[1], null);
 });
