@@ -273,7 +273,7 @@ function doubt(c) {
   if (claim) return `The emails say "${claim}", which is not in your product description.`;
   const who = `FROM contacts k JOIN contact_lists l ON l.contact_id=k.id WHERE l.list=? AND ${ALLOWED}`;
   if (!c.list) return 'It goes to all customers, not to one list.';
-  const again = get(`SELECT COUNT(*) n ${who} AND (EXISTS(SELECT 1 FROM enrollments e JOIN campaigns o ON o.id=e.campaign_id WHERE e.contact_id=k.id AND e.status='active' AND o.status IN ('running','paused') AND o.id<>?)
+  const again = get(`SELECT COUNT(*) n ${who} AND (EXISTS(SELECT 1 FROM enrollments e JOIN campaigns o ON o.id=e.campaign_id WHERE e.contact_id=k.id AND (e.status='held' OR (e.status='active' AND o.status IN ('running','paused'))) AND o.id<>?)
     OR EXISTS(SELECT 1 FROM messages m JOIN threads t ON t.id=m.thread_id WHERE t.contact_id=k.id AND m.campaign_id IS NOT NULL AND m.status IN ${COUNTED} AND m.at>?))`, c.list, c.id, Date.now() - 30 * DAY).n;
   if (again) return `${again} of these people are already in another campaign, or got a campaign email in the last 30 days.`;
   const unchecked = get(`SELECT COUNT(*) n ${who} AND k.verify=''`, c.list).n;
@@ -323,19 +323,23 @@ export function openCampaign(id) {
   if (c.ai_state) throw new UserError('The emails of this campaign are not written yet. Please wait a moment.');
   return c;
 }
-/** Adds people to a campaign, so they get the same emails. Anyone it would be too much for is left out. */
-export function addPeople(id, ids, now = Date.now(), wait = AUTO_DELAY) {
+/** Adds people to a campaign, so they get the same emails. Anyone it would be too much for is left out. With hold, they get nothing until the owner approves them. */
+export function addPeople(id, ids, now = Date.now(), wait = AUTO_DELAY, hold = false) {
   const c = openCampaign(id), out = { added: 0, already: 0, busy: 0, blocked: 0 };
   tx(() => {
     for (const k of new Set(ids)) {
       const p = get(`SELECT k.id, k.email, (${ALLOWED}) ok FROM contacts k WHERE k.id=?`, k);
       if (!p?.ok || (isLive() && FAKE.test(p.email))) { out.blocked++; continue; }
       if (c.status === 'draft' ? !c.list || get('SELECT 1 x FROM contact_lists WHERE contact_id=? AND list=?', k, c.list) : get('SELECT 1 x FROM enrollments WHERE campaign_id=? AND contact_id=?', id, k)) { out.already++; continue; }
-      if (get(`SELECT 1 x FROM enrollments e JOIN campaigns o ON o.id=e.campaign_id WHERE e.contact_id=? AND e.status='active' AND o.status IN ('running','paused')
+      if (get(`SELECT 1 x FROM enrollments e JOIN campaigns o ON o.id=e.campaign_id WHERE e.contact_id=? AND (e.status='held' OR (e.status='active' AND o.status IN ('running','paused')))
         UNION SELECT 1 FROM messages m JOIN threads t ON t.id=m.thread_id WHERE t.contact_id=? AND m.campaign_id IS NOT NULL AND m.status IN ${COUNTED} AND m.at>?`, k, k, now - 30 * DAY)) { out.busy++; continue; }
       if (c.status === 'draft') run('INSERT INTO contact_lists VALUES(?,?)', k, c.list);
-      else run('INSERT INTO enrollments(campaign_id,contact_id,due_at) VALUES(?,?,?)', id, k, wait && now + wait);
+      else run('INSERT INTO enrollments(campaign_id,contact_id,due_at,status) VALUES(?,?,?,?)', id, k, hold || !wait ? 0 : now + wait, hold ? 'held' : 'active');
       out.added++;
+    }
+    if (out.added && hold) { // the approval did not cover these people
+      if (c.status === 'draft') run('UPDATE campaigns SET approved_at=NULL, version=version+1 WHERE id=?', id);
+      return;
     }
     // Sending right away also skips the pause between two emails, but not the one after a mail server problem.
     if (out.added && !wait) run("UPDATE campaigns SET next_send_at=0 WHERE id=? AND status='running' AND note=''", id);
@@ -343,6 +347,22 @@ export function addPeople(id, ids, now = Date.now(), wait = AUTO_DELAY) {
     if (out.added && c.status === 'done') run("UPDATE campaigns SET status='paused', next_send_at=0, note='' WHERE id=?", id);
   });
   return { ...out, status: get('SELECT status s FROM campaigns WHERE id=?', id).s };
+}
+
+/** The owner's answer about people added while auto-approve was off. `last` is the newest one on the page the owner read, so nobody added later slips through. */
+export function answerHeld(id, last, yes) {
+  const c = openCampaign(id), who = "campaign_id=? AND status='held' AND id<=?";
+  if (!yes) return { people: run(`DELETE FROM enrollments WHERE ${who}`, id, last).changes, status: c.status };
+  if (!c.approved_at) throw new UserError('The emails of this campaign were changed. Approve them first.');
+  const people = tx(() => {
+    const n = run(`UPDATE enrollments SET status='active', due_at=0 WHERE ${who}`, id, last).changes;
+    if (!n) throw new UserError('These people were already approved or left out.');
+    run("UPDATE campaigns SET next_send_at=0 WHERE id=? AND status='running' AND note=''", id);
+    if (c.status === 'done') run("UPDATE campaigns SET status='paused', note='' WHERE id=?", id);
+    return n;
+  });
+  if (c.status === 'done') startCampaign(id); // it had only stopped because nobody was left
+  return { people, status: get('SELECT status s FROM campaigns WHERE id=?', id).s };
 }
 
 /** Puts the people of several campaigns into one. They keep their progress, get its emails from now on, and nobody is in it twice. */
@@ -363,7 +383,7 @@ export function combine(ids, keep) {
         if (!same) run('UPDATE enrollments SET campaign_id=? WHERE id=?', keep, e.id);
         else {
           const far = e.next_step > same.next_step ? e : same, ended = ['replied', 'stopped', 'done'].find(s => s === e.status || s === same.status);
-          run('UPDATE enrollments SET thread_id=?, next_step=?, due_at=?, status=? WHERE id=?', far.thread_id, far.next_step, Math.max(e.due_at, same.due_at), ended || 'active', same.id);
+          run('UPDATE enrollments SET thread_id=?, next_step=?, due_at=?, status=? WHERE id=?', far.thread_id, far.next_step, Math.max(e.due_at, same.due_at), ended || ([e, same].some(x => x.status === 'active') ? 'active' : 'held'), same.id);
           run('UPDATE messages SET enrollment_id=? WHERE enrollment_id=?', same.id, e.id);
           run('DELETE FROM enrollments WHERE id=?', e.id);
         }

@@ -58,7 +58,7 @@ export async function ingest(m, raw) {
       threadId, m.id, messageId, refs.join(' '), from, m.email, mail.subject || '', body, auto ? 'auto' : 'received', at);
     run('UPDATE threads SET unread=1, has_reply=1, last_at=MAX(last_at,?) WHERE id=?', at, threadId);
     if (stop) stopContact(contactId, 'unsubscribed');
-    else if (!auto) run("UPDATE enrollments SET status='replied' WHERE contact_id=? AND status IN ('active','done')", contactId);
+    else if (!auto) run("UPDATE enrollments SET status='replied' WHERE contact_id=? AND status IN ('active','done','held')", contactId);
   });
   return stop ? 'unsubscribe' : auto ? 'auto' : 'reply';
 }

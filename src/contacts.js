@@ -91,7 +91,7 @@ export function deleteContacts(ids) {
 
 export function stopContact(id, status) {
   run('UPDATE contacts SET status=? WHERE id=?', status, id);
-  run("UPDATE enrollments SET status='stopped' WHERE contact_id=? AND status='active'", id);
+  run("UPDATE enrollments SET status='stopped' WHERE contact_id=? AND status IN ('active','held')", id);
 }
 
 // {{name}}, {{first_name}}, {{company}}, any imported column, and {{first_name|there}} for a fallback.

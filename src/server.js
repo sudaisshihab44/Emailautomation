@@ -101,16 +101,18 @@ api.post('/password', (req, res) => {
 api.get('/log', (req, res) => res.json(all('SELECT at,ip,action,detail FROM audit ORDER BY id DESC LIMIT 200')));
 api.get('/readiness', async (req, res) => res.json(await ops.readiness()));
 
+// Emails to approve, or people added to a campaign while auto-approve was off.
+const TO_APPROVE = "((c.approved_at IS NULL AND c.status IN ('draft','paused')) OR EXISTS(SELECT 1 FROM enrollments e WHERE e.campaign_id=c.id AND e.status='held'))";
 // ---------- Today ----------
 api.get('/today', (req, res) => {
   const now = Date.now(), sod = engine.startOfDay(now);
   res.json({ mode: setting('mode', 'test'), today: cal.dayKey(now), dates: cal.dueCount(),
     sentToday: get(`SELECT COUNT(*) n FROM messages WHERE direction='out' AND status IN ${isLive() ? "('sent','sending','unknown','bounced')" : "('test')"} AND at>=?`, sod).n,
     repliesToday: get("SELECT COUNT(*) n FROM messages WHERE direction='in' AND status='received' AND at>=?", sod).n,
-    unread: get('SELECT COUNT(*) n FROM threads WHERE unread=1').n, drafts: get("SELECT (SELECT COUNT(*) FROM drafts) + (SELECT COUNT(*) FROM campaigns WHERE approved_at IS NULL AND status IN ('draft','paused')) n").n,
+    unread: get('SELECT COUNT(*) n FROM threads WHERE unread=1').n, drafts: get(`SELECT (SELECT COUNT(*) FROM drafts) + (SELECT COUNT(*) FROM campaigns c WHERE ${TO_APPROVE}) n`).n,
     contacts: get(`SELECT COUNT(*) n, SUM(status='active') active, SUM(status='unsubscribed') unsubscribed, SUM(status='bounced') bounced, SUM(verify IN ${BAD}) bad FROM contacts`),
     campaigns: campaigns().filter(c => ['running', 'paused'].includes(c.status)).slice(0, 6),
-    toApprove: get("SELECT COUNT(*) n FROM campaigns WHERE approved_at IS NULL AND status IN ('draft','paused') AND ai_state=''").n, aiError: setting('ai_error'),
+    toApprove: get(`SELECT COUNT(*) n FROM campaigns c WHERE ${TO_APPROVE} AND ai_state=''`).n, aiError: setting('ai_error'),
     mailboxes: get('SELECT COUNT(*) n FROM mailboxes').n,
     problems: all("SELECT email, last_error FROM mailboxes WHERE last_error IS NOT NULL") });
 });
@@ -144,7 +146,8 @@ api.post('/contacts/import', (req, res) => {
   const { ids } = r; delete r.ids;
   const now = req.body.start === 'now';
   if (write || to) setSetting('import_start', now ? 'now' : 'wait');
-  if (to) r.joined = engine.addPeople(to.id, ids, Date.now(), now ? 0 : undefined);
+  r.auto_on = setting('auto_approve') === '1';
+  if (to) r.joined = engine.addPeople(to.id, ids, Date.now(), now ? 0 : undefined, setting('auto_approve') !== '1');
   if (write) {
     const goal = str(req.body.goal, 3000), who = `FROM contacts k JOIN contact_lists l ON l.contact_id=k.id WHERE l.list=? AND ${ALLOWED}`;
     setSetting('import_goal', goal);
@@ -247,6 +250,7 @@ function campaigns() {
   return all(`SELECT c.*, (SELECT email FROM mailboxes WHERE id=c.mailbox_id) mailbox,
     (SELECT COUNT(*) FROM enrollments WHERE campaign_id=c.id) people,
     (SELECT COUNT(*) FROM enrollments WHERE campaign_id=c.id AND next_step>0) reached,
+    (SELECT COUNT(*) FROM enrollments WHERE campaign_id=c.id AND status='held') held,
     (SELECT COUNT(*) FROM enrollments WHERE campaign_id=c.id AND status='replied') replied,
     (SELECT COUNT(*) FROM messages WHERE campaign_id=c.id AND status='bounced') bounced
     , (SELECT subject FROM steps WHERE campaign_id=c.id AND position=0) subject
@@ -260,7 +264,7 @@ api.get('/activity', (req, res) => res.json(cal.activity(str(req.query.from), st
 api.get('/calendar', (req, res) => {
   const names = Object.fromEntries(all("SELECT c.id, c.name, c.list, (SELECT subject FROM steps WHERE campaign_id=c.id AND position=0) subject FROM campaigns c WHERE status='running'").map(c => [c.id, c]));
   res.json({ ...cal.calendar(str(req.query.from), str(req.query.to)), campaigns: names, overdue: cal.overdue(), mode: setting('mode', 'test'),
-    toApprove: get("SELECT COUNT(*) n FROM campaigns WHERE approved_at IS NULL AND status IN ('draft','paused') AND ai_state=''").n });
+    toApprove: get(`SELECT COUNT(*) n FROM campaigns c WHERE ${TO_APPROVE} AND ai_state=''`).n });
 });
 api.get('/calendar/:day', (req, res) => res.json(cal.dayMessages(req.params.day)));
 api.post('/events', (req, res) => res.json({ id: cal.saveEvent(req.body) }));
@@ -308,9 +312,9 @@ api.get('/campaigns/:id/review', (req, res) => {
   const c = campaigns().find(c => c.id === Number(req.params.id));
   if (!c) throw new UserError('Campaign not found.');
   const who = c.status === 'draft' ? [`FROM contacts k WHERE ${ALLOWED} AND (?='' OR k.id IN (SELECT contact_id FROM contact_lists WHERE list=?))`, c.list, c.list]
-    : [`FROM contacts k JOIN enrollments e ON e.contact_id=k.id WHERE ${ALLOWED} AND e.status='active' AND e.campaign_id=?`, c.id];
+    : [`FROM contacts k JOIN enrollments e ON e.contact_id=k.id WHERE ${ALLOWED} AND e.status='${c.held && c.approved_at ? 'held' : 'active'}' AND e.campaign_id=?`, c.id];
   const steps = all('SELECT * FROM steps WHERE campaign_id=? ORDER BY position', c.id), people = all('SELECT k.* ' + who[0] + ' ORDER BY k.id LIMIT 3', ...who.slice(1));
-  res.json({ ...c, odd: steps.map(engine.oddWords).filter(Boolean), count: get('SELECT COUNT(*) n ' + who[0], ...who.slice(1)).n, unchecked: get("SELECT COUNT(*) n " + who[0] + " AND k.verify=''", ...who.slice(1)).n, steps,
+  res.json({ ...c, lastHeld: get("SELECT MAX(id) n FROM enrollments WHERE campaign_id=? AND status='held'", c.id).n, odd: steps.map(engine.oddWords).filter(Boolean), count: get('SELECT COUNT(*) n ' + who[0], ...who.slice(1)).n, unchecked: get("SELECT COUNT(*) n " + who[0] + " AND k.verify=''", ...who.slice(1)).n, steps,
     samples: people.map(p => ({ to: p.email, emails: steps.map(s => ({ delay: s.delay_days, subject: render(s.subject, p), body: render(s.body, p) + engine.footer(p) })) })) });
 });
 api.post('/campaigns/:id/approve', (req, res) => { engine.approveCampaign(Number(req.params.id), number(req.body.version)); res.json({ ok: true }); });
@@ -357,6 +361,7 @@ api.post('/campaigns/:id/start', (req, res) => {
   if (!['draft', 'paused'].includes(c?.status)) throw new UserError('This campaign cannot be started.');
   res.json({ people: engine.startCampaign(Number(req.params.id)) });
 });
+api.post('/campaigns/:id/held', (req, res) => res.json(engine.answerHeld(Number(req.params.id), number(req.body.last), req.body.yes === true)));
 api.post('/campaigns/:id/send-now', (req, res) => { engine.releaseWaiting(Number(req.params.id)); res.json({ ok: true }); });
 api.post('/campaigns/:id/pause', (req, res) => { run("UPDATE campaigns SET status='paused' WHERE id=? AND status='running'", req.params.id); res.json({ ok: true }); });
 api.post('/campaigns/:id/simulate', async (req, res) => res.json({ sent: await engine.simulateDay(Number(req.params.id)) }));

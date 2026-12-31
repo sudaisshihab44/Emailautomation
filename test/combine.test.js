@@ -47,3 +47,14 @@ test('opening the hours, or Send now, ends the wait but not a follow-up', async 
   await engine.tick(nine); assert.equal(inside(c)[0], 'a 0 active'); engine.releaseWaiting(c); await engine.tick(nine); assert.deepEqual(inside(c), ['a 1 active', 'b 1 active']);
   run("UPDATE campaigns SET status='paused' WHERE id=?", c); assert.throws(() => engine.releaseWaiting(c), /resume/); assert.equal(engine.opensNow(old, nine), false);
 });
+test('with auto-approve off, added people get nothing until the owner approves them', async () => {
+  run('DELETE FROM campaigns'); run('DELETE FROM messages'); run("UPDATE contacts SET status='active'"); const c = mk('H', 'running'), last = () => get("SELECT MAX(id) n FROM enrollments WHERE status='held'").n;
+  put(c, 'a@w.com', 1, 'active', at + 9e8); assert.equal(engine.addPeople(c, [id('b@w.com')], at, 0, true).added, 1); await engine.tick(at + MIN); await engine.tick(at + 60 * MIN);
+  engine.releaseWaiting(c); await engine.tick(at + 61 * MIN); assert.deepEqual(inside(c), ['a 1 active', 'b 0 held'], 'Send now does not skip the approval'); assert.equal(engine.addPeople(mk('H2'), [id('b@w.com')], at).busy, 1);
+  const seen = last(); engine.addPeople(c, [id('d@w.com')], at, 0, true); assert.equal(engine.answerHeld(c, seen, true).people, 1); assert.deepEqual(inside(c), ['a 1 active', 'b 0 active', 'd 0 held'], 'only the people on the page');
+  await engine.tick(at + 62 * MIN); assert.equal(inside(c)[1], 'b 1 active'); assert.equal(engine.answerHeld(c, last(), false).people, 1); assert.equal(inside(c).length, 2); assert.throws(() => engine.answerHeld(c, 1e9, true), /already/);
+  const done = mk('HD', 'done'); engine.addPeople(done, [id('e@w.com')], at, 0, true); assert.equal(status(done), 'done'); assert.equal(engine.answerHeld(done, last(), true).status, 'running');
+  importContacts('email\nf@w.com', 'HR'); const d = mk('HR', 'draft'); engine.addPeople(d, [id('g@w.com')], at, 0, true); assert.equal(get('SELECT approved_at a FROM campaigns WHERE id=?', d).a, null, 'an approved draft needs a new approval');
+  const p = mk('HP'), q = mk('HQ'); put(p, 'h@w.com', 0, 'held'); put(q, 'h@w.com', 0, 'held'); put(q, 'i@w.com', 0, 'held'); engine.combine([p, q], p); assert.deepEqual(inside(p), ['h 0 held', 'i 0 held'], 'combining is no approval');
+  run('UPDATE campaigns SET approved_at=NULL WHERE id=?', p); assert.throws(() => engine.answerHeld(p, 1e9, true), /changed/);
+});
