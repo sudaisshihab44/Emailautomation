@@ -7,10 +7,10 @@ let ck = '';
 const call = async (u, body, h = {}) => { const r = await fetch(base + u, { method: body ? 'POST' : 'GET', headers: { cookie: ck, ...(body ? { 'content-type': 'application/json' } : {}), ...h }, body: body && JSON.stringify(body) }); return { s: r.status, c: r.headers.get('set-cookie'), j: await r.json().catch(() => null) }; };
 test('login rules', async () => {
   assert.equal((await call('/api/today')).s, 401);
-  assert.equal((await call('/api/login', { password: 'long-enough-1' }, { 'x-forwarded-for': '1.2.3.4' })).s, 403);
-  assert.equal((await call('/api/login', { password: 'short' })).s, 400);
-  const r = await call('/api/login', { password: 'long-enough-1' }); assert.equal(r.s, 200); assert.match(r.c, /HttpOnly.*SameSite=Strict/); ck = r.c.split(';')[0];
-  assert.equal((await call('/api/login', { password: 'wrong-password' })).s, 401);
+  assert.equal((await call('/api/signup', { email: 'boss@shop.test', password: 'long-enough-1' }, { 'x-forwarded-for': '1.2.3.4' })).s, 403);
+  assert.equal((await call('/api/signup', { email: 'boss@shop.test', password: 'short' })).s, 400);
+  const r = await call('/api/signup', { email: 'boss@shop.test', password: 'long-enough-1' }); assert.equal(r.s, 200); assert.match(r.c, /HttpOnly.*SameSite=Strict/); ck = r.c.split(';')[0];
+  assert.equal((await call('/api/login', { email: 'boss@shop.test', password: 'wrong-password' })).s, 401);
   assert.equal((await fetch(base + '/api/mode', { method: 'POST', headers: { cookie: ck }, body: '{}' })).status, 415);
 });
 test('one copy only, health check, password change, per-visitor lockout', async () => {
@@ -20,9 +20,9 @@ test('one copy only, health check, password change, per-visitor lockout', async 
   assert.match((await fetch(base + '/api/today', { headers: { cookie: ck } })).headers.get('x-app-version'), /^[0-9a-f]{12}$/);
   assert.equal((await call('/api/password', { current: 'x', next: 'another-long-one' })).s, 400);
   assert.equal((await call('/api/password', { current: 'long-enough-1', next: 'another-long-one' })).s, 200); assert.equal((await call('/api/settings')).s, 200);
-  for (let i = 0; i < 10; i++) await call('/api/login', { password: 'bad' }, { 'x-forwarded-for': '9.9.9.9' });
-  assert.equal((await call('/api/login', { password: 'another-long-one' }, { 'x-forwarded-for': '9.9.9.9' })).s, 429);
-  assert.equal((await call('/api/login', { password: 'another-long-one' }, { 'x-forwarded-for': '8.8.8.8' })).s, 200);
+  for (let i = 0; i < 10; i++) await call('/api/login', { email: 'boss@shop.test', password: 'bad' }, { 'x-forwarded-for': '9.9.9.9' });
+  assert.equal((await call('/api/login', { email: 'boss@shop.test', password: 'another-long-one' }, { 'x-forwarded-for': '9.9.9.9' })).s, 429);
+  assert.equal((await call('/api/login', { email: 'boss@shop.test', password: 'another-long-one' }, { 'x-forwarded-for': '8.8.8.8' })).s, 200);
   const r = (await call('/api/readiness')).j; assert.equal(r.checks.find(c => c.label === 'Recent backup').ok, true); assert.equal(r.checks[0].ok, false);
 });
 test('import, campaign, simulate, draft, reply, unsubscribe page', async () => {

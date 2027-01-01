@@ -7,7 +7,7 @@ Import customers, send them a set number of emails each day, and handle replies 
     npm install
     npm start
 
-Open http://localhost:4300 and choose a password. Emails only go out while the app is running. Forgot the password? Run `npm run reset-password`.
+Open http://localhost:4300 and sign up. The first account is the owner's. Emails only go out while the app is running. Forgot the password? Run `npm run reset-password -- name@example.com` and open the link it prints. Invite other people in Settings, People.
 
 ## First campaign
 
@@ -70,7 +70,7 @@ You need a small Linux server (VPS). Shared website hosting usually cannot keep 
 
        sudo systemctl daemon-reload && sudo systemctl enable --now mail-desk && sudo systemctl reload caddy
 
-6. Log in, then remove `ADMIN_PASSWORD` from `/etc/mail-desk.env`. It is only used the first time.
+6. Open the site and sign up as the owner. Enter `ADMIN_PASSWORD` as the current dashboard password, then remove it from `/etc/mail-desk.env`. It is only used this once.
 7. In Settings, save the public web address, then press **Run check** under "Ready for real use?".
 8. Point a free uptime monitor at `https://app.yourdomain.com/healthz`.
 
@@ -80,7 +80,7 @@ Run the app in only one place at a time, or customers could get the same email t
 
 ## Security
 
-- Every page of data needs the login. Logins, wrong passwords and important changes are listed in Settings, Account, Activity.
+- Every page of data needs a sign-in, and nobody can sign up without a link from the owner. A link is for one address, works once and ends after 7 days. Sign-ins, wrong passwords and important changes are listed in Settings, Account, Activity.
 - Requests are limited per visitor, and ten wrong passwords block that visitor for 15 minutes.
 - Away from this computer the app only works through `https://`. The web server in front must run on the same machine and pass `X-Forwarded-For` and `X-Forwarded-Proto` (Caddy does this by itself).
 - One copy is for one business. Give each client their own copy, with its own `data` folder and password.

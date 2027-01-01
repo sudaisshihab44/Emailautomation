@@ -58,8 +58,8 @@ export const fingerprint = token => crypto.createHash('sha256').update(token).di
 for (const s of all('SELECT token FROM sessions WHERE length(token)=43')) run('UPDATE sessions SET token=? WHERE token=?', fingerprint(s.token), s.token);
 
 // ---------- Activity log. Never holds passwords, keys or message text. ----------
-export function log(ip, action, detail = '') {
-  run('INSERT INTO audit(at,ip,action,detail) VALUES(?,?,?,?)', Date.now(), ip, action, String(detail ?? '').slice(0, 200));
+export function log(ip, action, detail = '', who = '') {
+  run('INSERT INTO audit(at,ip,action,detail,who) VALUES(?,?,?,?,?)', Date.now(), ip, action, String(detail ?? '').slice(0, 200), who);
   // Counted apart, so someone hammering the login cannot push out the real history.
   const bad = action === 'Wrong password';
   run(`DELETE FROM audit WHERE (action='Wrong password')=? AND id <= (SELECT id FROM audit WHERE (action='Wrong password')=? ORDER BY id DESC LIMIT 1 OFFSET ?)`, +bad, +bad, bad ? 1000 : 10000);
@@ -70,7 +70,7 @@ const person = r => get('SELECT email FROM contacts WHERE id=?', r.params.id)?.e
 const txt = v => typeof v === 'string' ? v : '';
 const NAMES = { reoon: 'Reoon', groq: 'Groq', claude: 'Claude' };
 const ACTIONS = {
-  '/logout': () => ['Logged out'], '/password': () => ['Changed the password'], '/mode': r => [r.body.mode === 'live' ? 'Went live' : 'Switched to test mode'],
+  '/logout': () => ['Signed out'], '/invites': r => ['Made an invitation link', txt(r.body.email)], '/invites/:id/remove': r => ['Cancelled an invitation', get('SELECT email FROM invites WHERE id=?', r.params.id)?.email], '/team/:id/remove': r => ['Removed a person', get('SELECT email FROM users WHERE id=?', r.params.id)?.email], '/password': () => ['Changed the password'], '/mode': r => [r.body.mode === 'live' ? 'Went live' : 'Switched to test mode'],
   '/keys': r => [r.body.key ? 'Saved a key' : 'Removed a key', NAMES[txt(r.body.service)]], '/ai/use': r => ['Changed the AI', NAMES[txt(r.body.provider)]],
   '/auto': r => [`Turned auto-approve ${r.body.on === true ? 'on' : 'off'}`], '/settings': () => ['Changed business settings'], '/timezone': r => ['Changed the time zone', txt(r.body.zone) || 'Clock of the computer'],
   '/mailboxes': r => ['Connected a mailbox', txt(r.body.email)], '/mailboxes/:id/remove': r => ['Removed a mailbox', mailbox(r)], '/mailboxes/:id/limit': r => ['Changed a mailbox limit', mailbox(r)],
@@ -87,7 +87,7 @@ export function record(req, res, next) {
   const make = path === '/contacts/export' && req.method === 'GET' ? () => ['Downloaded all customers'] : path === '/replies/export' && req.method === 'GET' ? () => ['Downloaded all replies'] : req.method === 'POST' && ACTIONS[id ? path.replace(/\/\d+/, '/:id') : path];
   if (make) {
     const [action, detail] = make({ params: { id }, body: req.body });
-    res.on('finish', () => { if (res.statusCode < 400 && action) try { log(visitor(req), action, detail); } catch (e) { console.error('Activity log:', e.message); } });
+    res.on('finish', () => { if (res.statusCode < 400 && action) try { log(visitor(req), action, detail, req.user?.email); } catch (e) { console.error('Activity log:', e.message); } });
   }
   next();
 }

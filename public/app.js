@@ -30,7 +30,7 @@ async function api(path, body) {
   zone = r.headers.get('X-Time-Zone') || zone;
   const v = r.headers.get('X-App-Version'); if (v) { outdated ||= !!version && v !== version; version ||= v; }
   const j = await r.json().catch(() => ({ error: 'The server did not answer properly.' }));
-  if (r.status === 401 && path !== '/login') { gate(); throw new Error('Please log in.'); }
+  if (r.status === 401 && path !== '/login') { gate(); throw new Error('Please sign in.'); }
   if (!r.ok) throw new Error(j.error);
   return j;
 }
@@ -71,13 +71,25 @@ function moveMarker() {
 }
 addEventListener('resize', moveMarker); document.fonts?.ready.then(moveMarker);
 
+/** The Sign in and Sign up pages. An invitation link opens Sign up, also when someone is signed in on this device. */
 async function gate() {
-  const r = await fetch('/api/session'), s = await r.json(); zone = r.headers.get('X-Time-Zone') || zone;
-  if (s.ok) return shell();
-  document.title = 'Social Ops'; shown = ''; delete document.body.dataset.page;
-  $('#app').innerHTML = `<main class="gate"><div class="scene">${SCENE}</div><form data-form="login"><img src="/logo.png" width="223" height="61" alt="Social Ops"><h1>${s.setup ? 'Welcome' : 'Log in'}</h1><p>${s.setup ? 'Choose a password for this dashboard. Use at least 10 characters.' : 'Your email dashboard'}</p>
-    <label>Password<input type="password" name="password" required autocomplete="${s.setup ? 'new-password' : 'current-password'}" autofocus></label><button class="primary">${s.setup ? 'Create password' : 'Log in'}</button></form></main>`;
+  const [page, token] = location.hash.slice(1).split('/'), r = await fetch('/api/session'), s = await r.json(); zone = r.headers.get('X-Time-Zone') || zone;
+  const link = page === 'signup' && token;
+  if (s.ok && !link) { if (['signin', 'signup'].includes(page)) history.replaceState(null, '', '#today'); return shell(); }
+  let inv = null, why = '';
+  if (link && !s.setup) try { inv = await api('/invitation', { token }); } catch (e) { why = e.message; }
+  const up = s.setup || page === 'signup', field = (label, name, type, more = '') => `<label>${label}<input name="${name}" type="${type}" required ${more}></label>`;
+  const title = inv?.reset ? 'Choose a new password' : up ? 'Create your account' : 'Welcome back';
+  const extra = up && s.proof ? field('Current dashboard password', 'current', 'password', 'autocomplete="off"') + '<small>The password used until now, or ADMIN_PASSWORD on a new server.</small>'
+    : up && !s.setup && !inv ? field('Invitation link', 'link', 'text', 'autocomplete="off" placeholder="Paste the link from the owner"') : '';
+  document.title = (up ? 'Sign up' : 'Sign in') + ' | Social Ops'; shown = ''; delete document.body.dataset.page;
+  $('#app').innerHTML = `<main class="gate"><div class="scene">${SCENE}</div><form data-form="${up ? 'signup' : 'login'}" ${inv ? `data-token="${esc(token)}"` : ''}><img src="/logo.png" width="223" height="61" alt="Social Ops">
+    ${s.setup ? '' : `<div class="tabs">${[['signin', 'Sign in', !up], ['signup', 'Sign up', up]].map(([k, v, on]) => `<a href="#${k}" ${on ? 'class="on" aria-current="page"' : ''}>${v}</a>`).join('')}</div>`}<h1>${title}</h1>${why ? `<div class="note bad" role="alert">${esc(why)}</div>` : ''}
+    ${extra}${field('Email', 'email', 'email', `autocomplete="username" ${inv ? `readonly value="${esc(inv.email)}"` : ''}`)}${field('Password', 'password', 'password', `autocomplete="${up ? 'new-password' : 'current-password'}" ${up ? 'minlength="10" placeholder="At least 10 characters"' : ''}`)}
+    <label class="check"><input type="checkbox" id="showpw">Show password</label><button class="primary">${inv?.reset ? 'Save and sign in' : up ? 'Sign up' : 'Sign in'}</button>${up ? '' : '<details class="forgot"><summary>Forgot password?</summary><p>Ask the owner for a new password link. If you are the owner, run <code>npm run reset-password</code> where the app is installed.</p></details>'}</form></main>`;
+  $('.gate input:not([readonly])').focus();
 }
+const enter = () => { $('#toast').className = ''; history.replaceState(null, '', '#today'); shell(); };
 const PAGES = { today: 'Today', inbox: 'Inbox', drafts: 'Drafts', campaigns: 'Campaigns', calendar: 'Calendar', customers: 'Customers', settings: 'Settings' };
 const ICONS = { calendar: '<path d="M4 6h16v14H4zM4 10.5h16M8.5 3.5v4M15.5 3.5v4"/><path d="M8 14h2M14 14h2M8 17h2"/>', today: '<path d="M4 11.5 12 5l8 6.5V20h-5.5v-5h-5v5H4z"/>', inbox: '<path d="M4 13.5 6.5 5h11l2.5 8.5V19H4z"/><path d="M4 13.5h4.5l1.2 2.5h4.6l1.2-2.5H20"/>', drafts: '<path d="M5 19l1-4L16 5l3 3L9 18z"/><path d="M14 7l3 3"/>',
   campaigns: '<path d="M20 4 4 11l6 2.5L12.5 20z"/><path d="M20 4 10 13.5"/>', customers: '<circle cx="9" cy="8.5" r="3.2"/><path d="M3.5 19c.4-3.3 2.6-5 5.5-5s5.1 1.7 5.5 5"/><path d="M15.5 5.7a3 3 0 0 1 0 5.6M17 14.3c2 .6 3.2 2.2 3.5 4.7"/>',
@@ -86,7 +98,7 @@ const icon = k => `<svg width="22" height="22" viewBox="0 0 24 24" fill="none" s
 const CRAYONS = ['sun', 'peri', 'pink', 'mint', 'sky', 'peach'];
 const face = c => `<span class="face" aria-hidden="true" style="--c:var(--${CRAYONS[[...String(c.email || c.name || '')].reduce((n, x) => n + x.codePointAt(0), 0) % 6]})">${esc([...(c.name || c.email || '?').trim()][0])}</span>`;
 function shell() {
-  $('#app').innerHTML = `<div class="shell"><div class="band"></div><nav aria-label="Main"><span class="marker"></span><div class="brand"><img src="/logo.png" width="223" height="61" alt="Social Ops"></div>${Object.entries(PAGES).map(([k, v]) => `<a href="#${k}" data-nav="${k}">${icon(k)}<span>${v}</span></a>`).join('')}<div class="foot"><span class="modeline" id="modeline"></span>${btn('logout', icon('logout') + 'Log out')}</div></nav><main id="main"></main></div>`;
+  $('#app').innerHTML = `<div class="shell"><div class="band"></div><nav aria-label="Main"><span class="marker"></span><div class="brand"><img src="/logo.png" width="223" height="61" alt="Social Ops"></div>${Object.entries(PAGES).map(([k, v]) => `<a href="#${k}" data-nav="${k}">${icon(k)}<span>${v}</span></a>`).join('')}<div class="foot"><span class="modeline" id="modeline"></span>${btn('logout', icon('logout') + 'Sign out')}</div></nav><main id="main"></main></div>`;
   route();
 }
 let seq = 0;
@@ -354,10 +366,10 @@ const views = {
       <div class="row"><button class="primary">Send</button>${btn('savedraft', 'Save draft')}</div></form>`;
   },
   async settings(tab) {
-    const [s, boxes, never, log] = await Promise.all([api('/settings'), api('/mailboxes'), api('/never'), tab === 'account' ? api('/log') : []]);
+    const [s, boxes, never, log, team] = await Promise.all([api('/settings'), api('/mailboxes'), api('/never'), tab === 'account' ? api('/log') : [], tab === 'people' ? api('/team') : null]);
     const keyForm = (id, name, on, help) => `<form class="camp" data-form="key" data-service="${id}"><h3>${name} ${on ? '<span class="tag active">connected</span>' : ''} ${s.ai === id ? '<span class="tag active">writes your emails</span>' : ''}</h3><p class="soft">${help}</p><div class="row"><input name="key" type="password" autocomplete="off" aria-label="${name} key" placeholder="${on ? 'Paste a new key to replace it' : 'Paste the API key'}" required><button>Save key</button>${on && id !== 'reoon' && s.ai !== id ? btn('useai', 'Use this AI', { provider: id }) : ''}${on ? btn('rmkey', 'Remove', { service: id }, 'danger') : ''}</div></form>`;
     mode = s.mode;
-    const TABS = { sending: 'Sending', mailboxes: 'Mailboxes', business: 'Your business', services: 'AI and checks', blocked: 'Never email', account: 'Account' };
+    const TABS = { sending: 'Sending', mailboxes: 'Mailboxes', business: 'Your business', services: 'AI and checks', blocked: 'Never email', ...(s.me.role === 'owner' ? { people: 'People' } : {}), account: 'Account' };
     if (!TABS[tab]) tab = 'sending';
     const parts = { sending: `<section class="card"><div class="head" style="margin:0"><div><h2 style="margin:0">Ready for real use?</h2><span class="soft">Checks your mailbox, domain records, backups and tests.</span></div>${btn('ready', 'Run check')}</div><div id="ready"></div></section><section class="card"><h2>Sending mode</h2>${mode === 'live' ? '<div class="note good" style="margin:0">Live mode is on. Running campaigns send real emails. To stop one, press Pause in Campaigns.</div>' : '<p>Test mode is on, so nothing is really sent. Going live clears the test emails and pauses campaigns until you start them.</p>' + btn('mode', 'Go live', { m: 'live' }, 'primary')}</section>
       <form class="card" data-form="timezone"><h2>Time zone</h2><p>Sending hours, daily limits, follow-ups and the calendar use this clock. It is now ${show(Date.now(), { weekday: 'long', hour: 'numeric', minute: '2-digit' })}, ${zoneName()}.</p><div class="row"><select name="zone" aria-label="Time zone" style="width:auto">${opt('', 'Same as the computer it runs on', s.time_zone)}${Object.entries(s.zones || {}).map(([k, v]) => opt(k, v, s.time_zone)).join('')}</select><button>Save time zone</button></div></form>
@@ -375,8 +387,11 @@ const views = {
       <label>About your product or service<textarea name="about" rows="9" placeholder="What you sell, who it is for, prices, delivery, opening hours. The AI only uses facts written here.">${esc(s.about)}</textarea></label>
       <label class="check"><input type="checkbox" name="ai_replies" ${s.ai_replies ? 'checked' : ''}>Draft an answer to every new customer reply. Drafts wait for you and are never sent on their own.</label>
       <label>Public web address (once on your subdomain)<input name="public_url" placeholder="https://app.yourdomain.com" value="${esc(s.public_url)}"></label><p class="soft">Until this is filled in, customers unsubscribe by replying STOP. After that, emails include an unsubscribe link.</p><button class="primary">Save</button></form>`,
-      account: `<form class="card" data-form="password"><h2>Change password</h2><div class="grid"><label>Current password<input name="current" type="password" autocomplete="current-password" required></label><label>New password, at least 10 characters<input name="next" type="password" autocomplete="new-password" minlength="10" required></label></div><button>Change password</button></form><section class="card bar"><div><strong>Log out</strong><div class="soft">You will need your password to come back.</div></div>${btn('logout', 'Log out')}</section>
-      <section class="card"><h2>Activity</h2><p class="soft">Logins, wrong passwords and important changes. If you see something you did not do, change your password. That logs out every other device.</p>${log.length ? `<div class="log"><table><thead><tr><th>When</th><th>What</th><th>From</th></tr></thead><tbody>${log.map(l => `<tr><td>${when(l.at)}</td><td>${l.action === 'Wrong password' ? tag('failed') + ' ' : ''}${esc(l.action)}${l.detail ? `<div class="soft">${esc(l.detail)}</div>` : ''}</td><td>${l.ip === 'local' ? 'This computer' : esc(l.ip)}</td></tr>`).join('')}</tbody></table></div>` : '<p>Nothing yet.</p>'}</section>` };
+      people: team && `<section class="card"><h2>Invite someone</h2><p>They can see all customers and conversations, send emails and change settings. Only you can invite or remove people.</p><form class="row" data-form="invite"><input name="email" type="email" aria-label="Their email address" placeholder="name@company.com" required style="flex:1;min-width:220px;max-width:360px"><button class="primary">Create invitation link</button></form><div id="newlink" role="status" style="margin-top:14px"></div>
+      ${team.invites.length ? `<h3>Waiting for an answer</h3>${team.invites.map(i => `<div class="camp head"><div><strong>${esc(i.email)}</strong><div class="soft">The link works until ${when(i.expires)}.</div></div><div class="row">${btn('newlink', 'New link', { email: i.email })}${btn('rminvite', 'Cancel', { id: i.id, email: i.email }, 'danger')}</div></div>`).join('')}` : ''}</section>
+      <section class="card"><h2>Who can sign in</h2>${team.people.map(u => `<div class="camp head"><div><strong>${esc(u.name || u.email)}</strong> ${u.role === 'owner' ? '<span class="tag active">owner</span>' : ''}<div class="soft">${esc(u.email)}. Last activity ${when(u.seen)}.</div></div>${u.role === 'owner' ? '' : `<div class="row">${btn('newlink', 'New password link', { email: u.email })}${btn('rmperson', 'Remove', { id: u.id, email: u.email }, 'danger')}</div>`}</div>`).join('')}</section>`,
+      account: `<section class="card bar"><div><strong>${esc(s.me.name || s.me.email)}</strong> ${s.me.role === 'owner' ? '<span class="tag active">owner</span>' : ''}<div class="soft">Signed in as ${esc(s.me.email)}. You will need your password to come back.</div></div>${btn('logout', 'Sign out')}</section><form class="card" data-form="password"><h2>Change password</h2><div class="grid"><label>Current password<input name="current" type="password" autocomplete="current-password" required></label><label>New password, at least 10 characters<input name="next" type="password" autocomplete="new-password" minlength="10" required></label></div><button>Change password</button></form>
+      <section class="card"><h2>Activity</h2><p class="soft">Sign-ins, wrong passwords and important changes. If you see something nobody here did, change your password. That signs out your other devices.</p>${log.length ? `<div class="log"><table><thead><tr><th>When</th><th>What</th><th>Who and where</th></tr></thead><tbody>${log.map(l => `<tr><td>${when(l.at)}</td><td>${l.action === 'Wrong password' ? tag('failed') + ' ' : ''}${esc(l.action)}${l.detail ? `<div class="soft">${esc(l.detail)}</div>` : ''}</td><td>${l.who ? `<div class="clip">${esc(l.who)}</div>` : ''}<span class="soft">${l.ip === 'local' ? 'This computer' : esc(l.ip)}</span></td></tr>`).join('')}</tbody></table></div>` : '<p>Nothing yet.</p>'}</section>` };
     return head('Settings') + `<div class="tabs" role="navigation" aria-label="Settings sections">${Object.entries(TABS).map(([k, v]) => `<a href="#settings/${k}" ${k === tab ? 'class="on" aria-current="page"' : ''}>${v}</a>`).join('')}</div>` + parts[tab];
   },
 };
@@ -464,7 +479,11 @@ const actions = {
   nofile() { const f = $('#importfile'); f.value = ''; $('#nofile').hidden = true; f.focus(); },
   openimport() { const d = $('#importbox'); d.open = true; d.scrollIntoView({ block: 'start' }); $('[name=file]', d).focus(); },
   go: d => { location.hash = d.to; }, compose: () => { location.hash = 'compose'; },
-  async logout() { await api('/logout', {}); gate(); },
+  async logout() { await api('/logout', {}); history.replaceState(null, '', '#signin'); gate(); },
+  async newlink({ email }) { const r = await api('/invites', { email }); await route(); showLink(r); },
+  async copylink() { const i = $('#invitelink'); i.select(); try { await navigator.clipboard.writeText(i.value); } catch { document.execCommand('copy'); } toast('Link copied.'); },
+  async rminvite({ id, email }) { if (await sure(`Cancel the invitation for ${email}? The link stops working.`)) { await api(`/invites/${id}/remove`, {}); reload(); } },
+  async rmperson({ id, email }) { if (await sure(`Remove ${email}? They are signed out at once and cannot come back without a new invitation. Customers and campaigns stay.`)) { await api(`/team/${id}/remove`, {}); toast('Removed.'); reload(); } },
   async start({ id }) { if (mode === 'live' && !await sure('Start sending real emails to your customers?')) return; const r = await api(`/campaigns/${id}/start`, {}); flyPlane(); toast(`Started. ${num(r.people)} customers to email.`); reload(); },
   async sendnow({ id }) { if (mode === 'live' && !await sure('Send without waiting? Real emails start going out now, a few minutes apart.')) return; await api(`/campaigns/${id}/send-now`, {}); flyPlane(); toast('The first email goes out within a minute.'); reload(); },
   async pause({ id }) { await api(`/campaigns/${id}/pause`, {}); toast('Paused.'); reload(); },
@@ -547,9 +566,15 @@ const actions = {
   async check({ id }) { await api(`/mailboxes/${id}/check`, {}); toast('Sending and reading both work.'); },
   async rmbox({ id, email }) { if (await sure(`Remove ${email}? Your conversations stay.`)) { await api(`/mailboxes/${id}/remove`, {}); reload(); } },
 };
+function showLink({ token, email, reset }) {
+  const local = ['localhost', '127.0.0.1'].includes(location.hostname);
+  $('#newlink').innerHTML = `<div class="note good"><strong>${reset ? 'New password link' : 'Invitation'} for ${esc(email)}</strong><div class="row" style="margin:10px 0"><input id="invitelink" readonly aria-label="Link" value="${esc(location.origin + '/#signup/' + token)}" style="flex:1;min-width:200px">${btn('copylink', 'Copy link', {}, 'primary')}</div>Send it to them yourself. It works once, for 7 days, and is not shown again.${local ? ' <strong>For now it only opens on this computer.</strong> Once the dashboard is on your web address, make the link there.' : ''}</div>`;
+}
 const base64 = file => new Promise((ok, no) => { const r = new FileReader(); r.onload = () => ok(r.result.split(',')[1]); r.onerror = () => no(new Error('The file could not be read. If it changed after you chose it, choose it again.')); r.readAsDataURL(file); });
 const forms = {
-  async login(f) { await api('/login', formData(f)); shell(); },
+  async login(f) { await api('/login', formData(f)); enter(); },
+  async signup(f) { const { link, ...d } = formData(f); await api('/signup', { ...d, token: f.dataset.token || (/([\w-]{43})\/?\s*$/.exec(link || '') || [])[1] }); enter(); },
+  async invite(f) { const r = await api('/invites', formData(f)); await route(); showLink(r); },
   async import(f) {
     const file = f.file.files[0];
     if (!file && !f.text.value.trim()) throw new Error('Choose a file or paste the emails first.');
@@ -581,7 +606,7 @@ const forms = {
   async event(f) { const d = formData(f); await api('/events', { ...d, id: f.dataset.id }); editing = remind = null; toast('Saved.'); goDay(d.day); },
   async never(f) { await api('/never', { text: f.text.value }); toast('Added.'); reload(); },
   async key(f) { await api('/keys', { service: f.dataset.service, key: f.key.value }); toast('Connected.'); reload(); },
-  async password(f) { await api('/password', formData(f)); f.reset(); toast('Password changed. Other devices are logged out.'); },
+  async password(f) { await api('/password', formData(f)); f.reset(); toast('Password changed. Your other devices are signed out.'); },
   async settings(f) { await api('/settings', formData(f)); toast('Saved.'); },
 };
 async function guard(el, fn) { if (el?.disabled) return; if (el) el.disabled = true; try { await fn(); } catch (e) { toast(e.message, true); } finally { if (el) el.disabled = false; } }
@@ -593,12 +618,13 @@ document.addEventListener('change', e => {
   if ((x.id === 'rfrom' || x.id === 'rto') && isDay(x.value)) { const p = period(); p[x.id.slice(1)] = x.value; if (p.from <= p.to) { keep('range', p); say(showActivity()); } else toast('The first date must be before the last date.', true); }
   if (x.id === 'caljump' && isDay(x.value)) goDay(x.value);
   if (x.dataset.done) say(api(`/events/${x.dataset.done}/done`, { done: x.checked }).then(reload));
+  if (x.id === 'showpw') $$('.gate input[name=password], .gate input[name=current]').forEach(i => i.type = x.checked ? 'text' : 'password');
   if (x.id === 'importfile') $('#nofile').hidden = !x.files.length;
   if (x.id === 'importto') { $('#goalbox').hidden = x.value !== 'new'; $('#joinhint').hidden = !Number(x.value); const a = $('#autobox'); if (a) a.hidden = x.value !== 'new'; $('#startbox').hidden = !(a && (Number(x.value) || x.value === 'new')); }
   if (x.dataset.pick) { picked[x.checked ? 'add' : 'delete'](Number(x.dataset.pick)); $('#pickbar').innerHTML = pickBar(); }
   if (e.target.id === 'ifilter') { inboxFilter = e.target.value; reload(); }
   if (e.target.id === 'provider') { const g = e.target.value === 'gmail'; $('#servers').hidden = g; $('#gmailhelp').hidden = !g; $('#pwlabel').textContent = g ? 'Gmail app password' : 'Mailbox password'; }
 });
-window.addEventListener('hashchange', () => { if (!location.hash.startsWith('#calendar')) editing = remind = null; route(); });
+window.addEventListener('hashchange', () => { if (!$('.shell') || location.hash.startsWith('#signup/')) return gate(); if (!location.hash.startsWith('#calendar')) editing = remind = null; route(); });
 gate();
 document.addEventListener('input', e => { if (e.target.matches('.reply textarea')) grow(e.target); });

@@ -11,6 +11,7 @@ import * as ops from './ops.js';
 import * as engine from './engine.js';
 import * as cal from './calendar.js';
 import * as sec from './security.js';
+import * as accounts from './accounts.js';
 import * as tz from './timezone.js';
 import { imapClient, syncAll } from './inbox.js';
 const { UserError } = engine, { isLocal, visitor } = sec;
@@ -35,15 +36,13 @@ app.post('/u/:token', (req, res) => {
   res.send(page('<h1>You are unsubscribed</h1><p>We will not email you again.</p>'));
 });
 
-// ---------- Login ----------
-const hash = (pw, salt = crypto.randomBytes(16).toString('hex')) => salt + ':' + crypto.scryptSync(pw, salt, 32).toString('hex');
-const same = (pw, stored) => crypto.timingSafeEqual(Buffer.from(hash(pw, stored.split(':')[0])), Buffer.from(stored));
-if (process.env.ADMIN_PASSWORD && !setting('password') && (process.env.ADMIN_PASSWORD.length < 10 || process.env.ADMIN_PASSWORD === 'change-this-to-a-long-password')) {
-  console.error('ADMIN_PASSWORD must be your own password of at least 10 characters. Change it and start again.'); process.exit(1);
+// ---------- Sign in and sign up ----------
+// ADMIN_PASSWORD proves who may make the owner's account on a new server.
+if (process.env.ADMIN_PASSWORD && !accounts.anyone() && !setting('password')) {
+  if (process.env.ADMIN_PASSWORD.length < 10 || process.env.ADMIN_PASSWORD === 'change-this-to-a-long-password') { console.error('ADMIN_PASSWORD must be your own password of at least 10 characters. Change it and start again.'); process.exit(1); }
+  setSetting('password', accounts.hash(process.env.ADMIN_PASSWORD));
 }
-if (process.env.ADMIN_PASSWORD && !setting('password')) setSetting('password', hash(process.env.ADMIN_PASSWORD));
 const cookie = req => /(?:^|;\s*)md=([\w-]+)/.exec(req.headers.cookie || '')?.[1];
-const authed = req => { const t = cookie(req); return !!t && !!get('SELECT 1 x FROM sessions WHERE token=? AND expires>?', sec.fingerprint(t), Date.now()); };
 // Failed logins are counted per visitor, so a stranger cannot lock the owner out.
 const failsByIp = new Map();
 
@@ -53,30 +52,54 @@ app.use('/api', sec.limit(600), sec.sameSiteOnly, (req, res, next) => {
   next();
 });
 app.use('/api', (req, res, next) => { res.set('X-Time-Zone', tz.current()); next(); }); // the browser shows times on the same clock
-app.get('/api/session', (req, res) => res.json({ ok: authed(req), setup: !setting('password') }));
-app.post('/api/login', express.json({ limit: '10kb' }), (req, res) => {
-  const now = Date.now(), pw = plain(req.body?.password);
-  for (const [ip, t] of failsByIp) { const keep = t.filter(x => x > now - 15 * 60000); keep.length ? failsByIp.set(ip, keep) : failsByIp.delete(ip); }
-  const ip = visitor(req), fails = failsByIp.get(ip) || [];
-  if (fails.length >= 10) return res.status(429).json({ error: 'Too many attempts. Wait 15 minutes.' });
-  if (!setting('password')) {
-    if (!isLocal(req)) return res.status(403).json({ error: 'Set ADMIN_PASSWORD on the server and restart to finish setup.' });
-    if (pw.length < 10) return res.status(400).json({ error: 'Use at least 10 characters.' });
-    setSetting('password', hash(pw));
-  } else if (!same(pw, setting('password'))) { failsByIp.set(ip, [...fails, now]); sec.log(ip, 'Wrong password'); return res.status(401).json({ error: 'Wrong password.' }); }
-  const token = crypto.randomBytes(32).toString('base64url');
-  run('DELETE FROM sessions WHERE expires<?', now);
-  run('INSERT INTO sessions VALUES(?,?)', sec.fingerprint(token), now + 7 * engine.DAY);
-  res.cookie('md', token, { httpOnly: true, sameSite: 'strict', secure: !isLocal(req), maxAge: 7 * engine.DAY });
-  sec.log(ip, 'Logged in');
+app.get('/api/session', (req, res) => { const setup = !accounts.anyone(); res.json({ ok: !!accounts.byToken(cookie(req)), setup, proof: setup && accounts.hasOldPassword() }); });
+const small = express.json({ limit: '10kb' });
+/** Ten wrong tries block this visitor for 15 minutes. Returns a function that counts one, or nothing when blocked. */
+function tries(req, res) {
+  const now = Date.now(), ip = visitor(req);
+  for (const [k, t] of failsByIp) { const keep = t.filter(x => x > now - 15 * 60000); keep.length ? failsByIp.set(k, keep) : failsByIp.delete(k); }
+  const fails = failsByIp.get(ip) || [];
+  if (fails.length >= 10) return void res.status(429).json({ error: 'Too many attempts. Wait 15 minutes.' });
+  return () => failsByIp.set(ip, [...fails, now]);
+}
+function welcome(req, res, user, action) {
+  res.cookie('md', accounts.open(user.id), { httpOnly: true, sameSite: 'strict', secure: !isLocal(req), maxAge: 7 * engine.DAY });
+  sec.log(visitor(req), action, '', user.email);
   res.json({ ok: true });
+}
+app.post('/api/login', small, (req, res) => {
+  const wrong = tries(req, res); if (!wrong) return;
+  const email = plain(req.body?.email), user = accounts.check(email, plain(req.body?.password));
+  if (!user) { wrong(); sec.log(visitor(req), 'Wrong password', accounts.known(email) || ''); return res.status(401).json({ error: 'Wrong email or password.' }); }
+  welcome(req, res, user, 'Signed in');
+});
+// The invitation travels in the body and after the # of the link, so it never lands in a server log.
+app.post('/api/invitation', small, (req, res) => {
+  const wrong = tries(req, res); if (!wrong) return;
+  const i = accounts.readInvite(plain(req.body?.token));
+  if (!i) { wrong(); return res.status(404).json({ error: 'This invitation has expired or was already used. Ask the owner for a new one.' }); }
+  res.json({ email: i.email, reset: i.reset });
+});
+app.post('/api/signup', small, (req, res) => {
+  const wrong = tries(req, res); if (!wrong) return;
+  const b = req.body || {}, pw = plain(b.password);
+  if (accounts.anyone()) {
+    if (!accounts.readInvite(plain(b.token))) { wrong(); return res.status(403).json({ error: 'You need an invitation to sign up. Ask the owner for a link.' }); }
+    if (b.email != null && plain(b.email).trim().toLowerCase() !== accounts.readInvite(plain(b.token)).email) { wrong(); return res.status(403).json({ error: 'This invitation is for another email address.' }); }
+    const user = accounts.useInvite(plain(b.token), plain(b.name), pw);
+    return welcome(req, res, user, user.reset ? 'Chose a new password' : 'Signed up');
+  }
+  if (accounts.hasOldPassword()) {
+    if (!accounts.same(plain(b.current), setting('password'))) { wrong(); sec.log(visitor(req), 'Wrong password'); return res.status(403).json({ error: 'The current dashboard password is wrong.' }); }
+  } else if (!isLocal(req)) return res.status(403).json({ error: 'Set ADMIN_PASSWORD on the server and restart to finish setup.' });
+  welcome(req, res, accounts.createOwner(plain(b.email), plain(b.name), pw), 'Created the owner account');
 });
 // Tells pages left open during an update that they are out of date (see route() in app.js).
 const VERSION = crypto.createHash('sha256').update(fs.readFileSync(path.resolve(import.meta.dirname, '../public/app.js'))).update(fs.readFileSync(import.meta.filename)).digest('hex').slice(0, 12);
 app.use('/api', (req, res, next) => { res.set('X-App-Version', VERSION); next(); });
-app.use('/api', (req, res, next) => authed(req) ? next() : res.status(401).json({ error: 'Please log in.' }));
+app.use('/api', (req, res, next) => (req.user = accounts.byToken(cookie(req))) ? next() : res.status(401).json({ error: 'Please sign in.' }));
 // These cost money, send email or connect to other servers.
-app.post(/^\/api\/(ai\/(campaign|reply)|send|sync|keys|check|password|mailboxes(\/\d+\/check)?|campaigns\/\d+\/(write|simulate))\/?$/i, sec.limit(30));
+app.post(/^\/api\/(ai\/(campaign|reply)|send|sync|keys|check|password|invites|mailboxes(\/\d+\/check)?|campaigns\/\d+\/(write|simulate))\/?$/i, sec.limit(30));
 app.use('/api/contacts/import', express.json({ limit: '15mb' }));
 app.use('/api', express.json({ limit: '1mb' }), sec.cleanBody, sec.record);
 
@@ -90,15 +113,14 @@ const oneLine = (v, max) => str(v, max).replace(/[\r\n]+/g, ' ');
 
 api.post('/logout', (req, res) => { run('DELETE FROM sessions WHERE token=?', sec.fingerprint(cookie(req))); res.clearCookie('md').json({ ok: true }); });
 
-api.post('/password', (req, res) => {
-  const next = plain(req.body.next);
-  if (!same(plain(req.body.current), setting('password'))) throw new UserError('The current password is wrong.');
-  if (next.length < 10) throw new UserError('Use at least 10 characters.');
-  setSetting('password', hash(next));
-  run('DELETE FROM sessions WHERE token<>?', sec.fingerprint(cookie(req))); // logs out every other device
-  res.json({ ok: true });
-});
-api.get('/log', (req, res) => res.json(all('SELECT at,ip,action,detail FROM audit ORDER BY id DESC LIMIT 200')));
+api.post('/password', (req, res) => { accounts.changePassword(req.user.id, plain(req.body.current), plain(req.body.next), cookie(req)); res.json({ ok: true }); });
+// Only the owner decides who gets in.
+const ownerOnly = (req, res, next) => req.user.role === 'owner' ? next() : res.status(403).json({ error: 'Only the owner can do this.' });
+api.get('/team', ownerOnly, (req, res) => res.json(accounts.team()));
+api.post('/invites', ownerOnly, (req, res) => res.json(accounts.invite(plain(req.body.email))));
+api.post('/invites/:id/remove', ownerOnly, (req, res) => { run('DELETE FROM invites WHERE id=?', req.params.id); res.json({ ok: true }); });
+api.post('/team/:id/remove', ownerOnly, (req, res) => { accounts.removePerson(Number(req.params.id)); res.json({ ok: true }); });
+api.get('/log', (req, res) => res.json(all('SELECT at,ip,action,detail,who FROM audit ORDER BY id DESC LIMIT 200')));
 api.get('/readiness', async (req, res) => res.json(await ops.readiness()));
 
 // Emails to approve, or people added to a campaign while auto-approve was off.
@@ -424,7 +446,7 @@ api.post('/send', async (req, res) => {
 });
 
 // ---------- Settings ----------
-api.get('/settings', (req, res) => res.json({ mode: setting('mode', 'test'), time_zone: setting('time_zone'), zones: tz.ZONES, business_name: setting('business_name'), address: setting('address'), public_url: setting('public_url'),
+api.get('/settings', (req, res) => res.json({ me: req.user, mode: setting('mode', 'test'), time_zone: setting('time_zone'), zones: tz.ZONES, business_name: setting('business_name'), address: setting('address'), public_url: setting('public_url'),
   about: setting('about'), ai_replies: setting('ai_replies') === '1', auto_approve: setting('auto_approve') === '1', reoon: !!setting('reoon_key'), claude: !!setting('claude_key'), groq: !!setting('groq_key'), ai: ai.provider() }));
 api.post('/settings', (req, res) => {
   const u = str(req.body.public_url);

@@ -54,9 +54,12 @@ CREATE TABLE IF NOT EXISTS checks(id INTEGER PRIMARY KEY, task_id TEXT, total IN
 db.exec(`CREATE TABLE IF NOT EXISTS events(id INTEGER PRIMARY KEY, title TEXT, day TEXT, time TEXT DEFAULT '', kind TEXT DEFAULT 'reminder',
   contact_id INTEGER REFERENCES contacts(id) ON DELETE SET NULL, note TEXT DEFAULT '', done INTEGER DEFAULT 0, created INTEGER);
 CREATE INDEX IF NOT EXISTS i_events ON events(day);
-CREATE TABLE IF NOT EXISTS audit(id INTEGER PRIMARY KEY, at INTEGER, ip TEXT, action TEXT, detail TEXT);`);
+CREATE TABLE IF NOT EXISTS audit(id INTEGER PRIMARY KEY, at INTEGER, ip TEXT, action TEXT, detail TEXT);
+CREATE TABLE IF NOT EXISTS users(id INTEGER PRIMARY KEY, email TEXT UNIQUE, name TEXT DEFAULT '', password TEXT, role TEXT, created INTEGER);
+CREATE TABLE IF NOT EXISTS invites(id INTEGER PRIMARY KEY, email TEXT UNIQUE, token TEXT UNIQUE, expires INTEGER, created INTEGER);`);
 // Columns added after the first version.
 for (const [table, col, def] of [['contacts', 'verify', "TEXT NOT NULL DEFAULT ''"], ['campaigns', 'approved_at', 'INTEGER'], ['campaigns', 'version', 'INTEGER NOT NULL DEFAULT 1'],
+  ['sessions', 'user_id', 'INTEGER'], ['audit', 'who', "TEXT NOT NULL DEFAULT ''"],
   ['threads', 'ai_seen', 'INTEGER NOT NULL DEFAULT 0'], ['drafts', 'ai', 'INTEGER NOT NULL DEFAULT 0'],
   // ai_state: '' = emails are there, 'writing' = the AI still has to write them, 'failed' = see ai_error
   ['campaigns', 'ai_state', "TEXT NOT NULL DEFAULT ''"], ['campaigns', 'ai_goal', "TEXT NOT NULL DEFAULT ''"], ['campaigns', 'ai_error', "TEXT NOT NULL DEFAULT ''"],

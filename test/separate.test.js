@@ -9,7 +9,7 @@ const { setSetting, seal, run } = await import('../src/db.js'), engine = await i
 const port = 20000 + process.pid % 20000, base = `http://127.0.0.1:${port}`, db = new DatabaseSync(path.join(dir, 'maildesk.db')), all = (q, ...p) => db.prepare(q).all(...p).map(x => ({ ...x }));
 const p = spawn(process.execPath, ['src/server.js'], { env: { ...process.env, DATA_DIR: dir, PORT: port }, stdio: ['ignore', 'pipe', 'inherit'] }); after(() => { p.kill(); groq.close(); db.close(); }); await new Promise(r => p.stdout.once('data', r));
 let ck = ''; const call = async (u, body) => { const r = await fetch(base + '/api' + u, { method: body ? 'POST' : 'GET', headers: { cookie: ck, 'content-type': 'application/json' }, body: body && JSON.stringify(body) }); ck ||= r.headers.get('set-cookie')?.split(';')[0]; const j = await r.json(); assert.equal(r.status, 200, JSON.stringify(j)); return j; };
-await call('/login', { password: 'long-enough-1' });
+await call('/signup', { email: 'boss@shop.test', password: 'long-enough-1' });
 const file = (shop, ...names) => 'Email,First Name,Company\n' + names.map(n => `${n}@shop.test,${n},${shop}`).join('\n');
 const bring = async (text, goal, list = '') => { const r = await call('/contacts/import', { text, consent: true, write: true, goal: 'Sell the ' + goal, list });
   for (let i = 0; i < 100 && all('SELECT ai_state s FROM campaigns WHERE id=?', r.campaign)[0].s; i++) await new Promise(r => setTimeout(r, 50)); return r.campaign; };

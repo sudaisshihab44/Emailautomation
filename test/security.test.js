@@ -1,6 +1,6 @@
 import { dir } from './helpers.js';
 import test, { after } from 'node:test'; import assert from 'node:assert/strict'; import { spawn } from 'node:child_process'; import fs from 'node:fs'; import http from 'node:http'; import path from 'node:path'; import { DatabaseSync } from 'node:sqlite';
-const port = 41000 + process.pid % 9000, base = `http://127.0.0.1:${port}`, PW = 'long-enough-1';
+const port = 41000 + process.pid % 9000, base = `http://127.0.0.1:${port}`, PW = 'long-enough-1', ME = 'boss@shop.test';
 let errors = '';
 const p = spawn(process.execPath, ['--disable-warning=ExperimentalWarning', 'src/server.js'], { env: { ...process.env, NODE_ENV: 'production', DATA_DIR: dir, PORT: port }, stdio: ['ignore', 'pipe', 'pipe'] });
 p.stderr.on('data', d => errors += d); after(() => p.kill()); await new Promise(r => p.stdout.once('data', r));
@@ -14,10 +14,10 @@ const call = (u, { body, method = body === undefined ? 'GET' : 'POST', cookie = 
 const ROUTES = [...fs.readFileSync('src/server.js', 'utf8').matchAll(/^api\.(get|post)\('([^']+)'/gm)].map(m => [m[1].toUpperCase(), '/api' + m[2]]);
 
 test('first password: only at this computer, not through a name pointed at it', async () => {
-  assert.equal((await call('/api/login', { body: { password: PW }, host: 'evil.example' })).s, 403);
-  assert.equal((await call('/api/login', { body: { password: PW }, 'x-forwarded-for': '1.2.3.4' })).s, 403);
-  const r = await call('/api/login', { body: { password: PW } }); assert.equal(r.s, 200); ck = r.h['set-cookie'][0].split(';')[0];
-  assert.match((await call('/api/login', { body: { password: PW }, 'x-forwarded-for': '1.2.3.4', 'x-forwarded-proto': 'https' })).h['set-cookie'][0], /HttpOnly; Secure; SameSite=Strict/);
+  assert.equal((await call('/api/signup', { body: { email: ME, password: PW }, host: 'evil.example' })).s, 403);
+  assert.equal((await call('/api/signup', { body: { email: ME, password: PW }, 'x-forwarded-for': '1.2.3.4' })).s, 403);
+  const r = await call('/api/signup', { body: { email: ME, password: PW } }); assert.equal(r.s, 200); ck = r.h['set-cookie'][0].split(';')[0];
+  assert.match((await call('/api/login', { body: { email: ME, password: PW }, 'x-forwarded-for': '1.2.3.4', 'x-forwarded-proto': 'https' })).h['set-cookie'][0], /HttpOnly; Secure; SameSite=Strict/);
 });
 test('every data route needs a login', async () => {
   assert.ok(ROUTES.length > 55, `found ${ROUTES.length}`);
@@ -32,7 +32,7 @@ test('other websites cannot use the API', async () => {
 test('HTTPS is required away from this computer', async () => {
   const f = { 'x-forwarded-for': '7.7.7.7', 'x-forwarded-proto': 'http', host: 'app.example.com' };
   const r = await call('/?a=1', f); assert.equal(r.s, 308); assert.equal(r.h.location, 'https://app.example.com/?a=1');
-  assert.equal((await call('/api/login', { ...f, body: { password: PW } })).s, 403); assert.equal((await call('/healthz', f)).s, 200);
+  assert.equal((await call('/api/login', { ...f, body: { email: ME, password: PW } })).s, 403); assert.equal((await call('/healthz', f)).s, 200);
   assert.match((await call('/', { ...f, 'x-forwarded-proto': 'https' })).h['strict-transport-security'], /max-age=31536000/); assert.equal((await call('/')).h['strict-transport-security'], undefined);
 });
 test('security headers', async () => {
@@ -72,8 +72,8 @@ test('request limits', async () => {
   const a = await many(601, '/api/session', { 'x-forwarded-for': '2.2.2.2' }); assert.equal(a.filter(s => s === 429).length, 1); assert.equal((await call('/api/session', { 'x-forwarded-for': '2.2.2.3' })).s, 200);
   assert.equal((await many(31, '/api/send', { body: {}, 'x-forwarded-for': '2.2.2.4' })).at(-1), 429); assert.equal((await many(61, '/u/guess', { 'x-forwarded-for': '2.2.2.5' })).at(-1), 429);
   // Someone switching between addresses of one IPv6 network is still one visitor.
-  for (let i = 0; i < 10; i++) await call('/api/login', { body: { password: 'bad' }, 'x-forwarded-for': `2001:db8:1:2::${i + 1}` });
-  assert.equal((await call('/api/login', { body: { password: PW }, 'x-forwarded-for': '2001:db8:1:2::ff' })).s, 429);
+  for (let i = 0; i < 10; i++) await call('/api/login', { body: { email: ME, password: 'bad' }, 'x-forwarded-for': `2001:db8:1:2::${i + 1}` });
+  assert.equal((await call('/api/login', { body: { email: ME, password: PW }, 'x-forwarded-for': '2001:db8:1:2::ff' })).s, 429);
 });
 test('activity log says what happened, without secrets; logins are stored as fingerprints', async () => {
   const id = (await call('/api/contacts?q=ann@shop')).j.rows[0].id;
