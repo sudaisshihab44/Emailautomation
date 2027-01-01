@@ -71,7 +71,7 @@ test('import with writing: own list only, waits in drafts, retry and delete', as
   const a = (await imp('email\nann@w.com\nbob@w.com', 'VIP')).j, b = (await imp('email\ncat@w.com', 'VIP')).j;
   const cs = (await call('/api/campaigns')).j, A = cs.find(c => c.id === a.campaign), B = cs.find(c => c.id === b.campaign);
   assert.equal(A.list, 'VIP'); assert.notEqual(B.list, 'VIP'); assert.equal((await call(`/api/campaigns/${B.id}/review`)).j.count, 1, 'second import reaches only its own people');
-  assert.equal((await call('/api/contacts?list=VIP')).j.total, 3); assert.ok((await imp('email\ndan@w.com')).j.campaign);
+  assert.equal((await call('/api/contacts?list=VIP')).j.total, 2, 'the first draft emails this list, so the second file stays out of it'); assert.equal((await call(`/api/campaigns/${A.id}/review`)).j.count, 2); assert.ok((await imp('email\ndan@w.com')).j.campaign);
   assert.equal(A.status, 'draft'); assert.equal(A.ai_state, 'failed'); assert.match(A.ai_error, /Settings/); assert.equal((await call(`/api/campaigns/${A.id}/approve`, { version: A.version })).s, 400);
   assert.equal((await call(`/api/campaigns/${A.id}/write`, {})).s, 200); assert.equal((await call(`/api/campaigns/${B.id}/delete`, {})).s, 200); 
   assert.equal((await call('/api/contacts/import', { consent: true, text: 'email\neve@w.com' })).j.campaign, undefined);

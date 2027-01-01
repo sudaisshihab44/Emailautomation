@@ -12,6 +12,8 @@ export const BAD = "('invalid','disabled','disposable','spamtrap')";
 // Who may be emailed. Every campaign query uses this one rule. Expects contacts aliased as k.
 export const ALLOWED = `k.status='active' AND k.verify NOT IN ${BAD} AND NOT EXISTS
   (SELECT 1 FROM never_email n WHERE n.pattern IN (k.email, substr(k.email, instr(k.email,'@')+1)))`;
+// The order of the file they were imported from. People who were here before are not moved to the front. Its value: the list.
+export const FILE_ORDER = '(SELECT o.rowid FROM contact_lists o WHERE o.contact_id=k.id AND o.list=?), k.id';
 export const isBlocked = email => !!get('SELECT 1 x FROM never_email WHERE pattern IN (?,?)', email, email.split('@')[1]);
 
 // Checked on the server too, because the browser's file picker can be bypassed.

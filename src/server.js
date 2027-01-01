@@ -3,7 +3,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { db, all, get, run, tx, setting, setSetting, isLive, seal } from './db.js';
-import { importContacts, addContact, validEmail, render, stopContact, deleteContacts, ALLOWED, BAD } from './contacts.js';
+import { importContacts, addContact, validEmail, render, stopContact, deleteContacts, ALLOWED, FILE_ORDER, BAD } from './contacts.js';
 import { toCsv, repliesCsv } from './exports.js';
 import * as reoon from './reoon.js';
 import * as ai from './ai.js';
@@ -140,12 +140,14 @@ api.post('/contacts/import', (req, res) => {
     own = `${base}, ${day}`;
     for (let i = 2; taken(own); i++) own = `${base}, ${day} (${i})`;
   };
-  if (write) ownList();
+  // A draft emails everyone in its list, so people from another file must not be put in that list.
+  const shared = list && !!get("SELECT 1 x FROM campaigns WHERE list=? AND status='draft' LIMIT 1", list);
+  if (write || shared) ownList();
   const to = !write && req.body.add_to ? engine.openCampaign(Number(req.body.add_to)) : null; // checked before anything is imported
-  let r; try { r = importContacts(req.body.file ? Buffer.from(plain(req.body.file), 'base64') : plain(req.body.text), [...new Set([list, own])]); }
+  let r; try { r = importContacts(req.body.file ? Buffer.from(plain(req.body.file), 'base64') : plain(req.body.text), shared ? own : [...new Set([list, own])]); }
   catch (e) { throw new UserError('Could not read that file: ' + e.message); }
   if (!r.rows) throw new UserError('No emails found. Choose a file with an email column, or paste the emails.');
-  const { ids } = r; delete r.ids;
+  const { ids } = r; delete r.ids; if (shared && !write) r.savedIn = own;
   const now = req.body.start === 'now';
   if (write || to) setSetting('import_start', now ? 'now' : 'wait');
   r.auto_on = setting('auto_approve') === '1';
@@ -309,7 +311,7 @@ api.post('/campaigns', (req, res) => {
 });
 api.post('/preview', (req, res) => {
   const list = str(req.body.list, 60);
-  const people = all(`SELECT * FROM contacts k WHERE ${ALLOWED} AND (?='' OR id IN (SELECT contact_id FROM contact_lists WHERE list=?)) ORDER BY id`, list, list);
+  const people = all(`SELECT * FROM contacts k WHERE ${ALLOWED} AND (?='' OR id IN (SELECT contact_id FROM contact_lists WHERE list=?)) ORDER BY ${FILE_ORDER}`, list, list, list);
   if (!people.length) throw new UserError('Import customers first to see a preview.');
   const tpl = str(req.body.subject) + '\n' + str(req.body.body, 50000), gaps = {};
   for (const p of people) { const miss = new Set(); render(tpl, p, miss); for (const k of miss) gaps[k] = (gaps[k] || 0) + 1; }
@@ -320,7 +322,7 @@ api.get('/campaigns/:id/review', (req, res) => {
   if (!c) throw new UserError('Campaign not found.');
   const who = c.status === 'draft' ? [`FROM contacts k WHERE ${ALLOWED} AND (?='' OR k.id IN (SELECT contact_id FROM contact_lists WHERE list=?))`, c.list, c.list]
     : [`FROM contacts k JOIN enrollments e ON e.contact_id=k.id WHERE ${ALLOWED} AND e.status='${c.held && c.approved_at ? 'held' : 'active'}' AND e.campaign_id=?`, c.id];
-  const steps = all('SELECT * FROM steps WHERE campaign_id=? ORDER BY position', c.id), people = all('SELECT k.* ' + who[0] + ' ORDER BY k.id LIMIT 3', ...who.slice(1));
+  const steps = all('SELECT * FROM steps WHERE campaign_id=? ORDER BY position', c.id), people = all('SELECT k.* ' + who[0] + ` ORDER BY ${c.status === 'draft' ? FILE_ORDER : 'e.id'} LIMIT 3`, ...who.slice(1), ...(c.status === 'draft' ? [c.list] : []));
   const recent = c.approved_at && !c.held ? 0 : get(`SELECT COUNT(*) n ${who[0]} AND ${engine.RECENT}`, ...who.slice(1), c.id, Date.now() - 30 * 86400000).n;
   res.json({ ...c, recent, lastHeld: get("SELECT MAX(id) n FROM enrollments WHERE campaign_id=? AND status='held'", c.id).n, odd: steps.map(engine.oddWords).filter(Boolean), count: get('SELECT COUNT(*) n ' + who[0], ...who.slice(1)).n, unchecked: get("SELECT COUNT(*) n " + who[0] + " AND k.verify=''", ...who.slice(1)).n, steps,
     samples: people.map(p => ({ to: p.email, emails: steps.map(s => ({ delay: s.delay_days, subject: render(s.subject, p), body: render(s.body, p) + engine.footer(p) })) })) });

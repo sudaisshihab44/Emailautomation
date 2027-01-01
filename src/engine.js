@@ -1,7 +1,7 @@
 import nodemailer from 'nodemailer';
 import crypto from 'node:crypto';
 import { all, get, run, tx, setting, setSetting, isLive, unseal } from './db.js';
-import { render, stopContact, isBlocked, ALLOWED } from './contacts.js';
+import { render, stopContact, isBlocked, ALLOWED, FILE_ORDER } from './contacts.js';
 
 export const DAY = 86400000;
 const COUNTED = "('sent','sending','unknown','bounced')";
@@ -247,7 +247,7 @@ export function startCampaign(id) {
   return tx(() => {
     if (c.status === 'draft') {
       run(`INSERT OR IGNORE INTO enrollments(campaign_id,contact_id) SELECT ?, k.id FROM contacts k WHERE ${ALLOWED}
-        AND (?='' OR k.id IN (SELECT contact_id FROM contact_lists WHERE list=?))`, id, c.list, c.list);
+        AND (?='' OR k.id IN (SELECT contact_id FROM contact_lists WHERE list=?)) ORDER BY ${FILE_ORDER}`, id, c.list, c.list, c.list);
     }
     const n = get(`SELECT COUNT(*) n FROM enrollments e JOIN contacts k ON k.id=e.contact_id WHERE e.campaign_id=? AND e.status='active' AND ${ALLOWED}`, id).n;
     if (!n) throw new UserError('There are no customers left to email in this campaign.');
@@ -379,8 +379,8 @@ export function combine(ids, keep) {
   if (!steps) throw new UserError('This campaign has no emails yet.');
   return tx(() => {
     for (const c of others) {
-      if (k.status === 'draft') run('INSERT OR IGNORE INTO contact_lists SELECT contact_id, ? FROM contact_lists WHERE list=?', k.list, c.list);
-      else if (c.status === 'draft') run(`INSERT OR IGNORE INTO enrollments(campaign_id,contact_id) SELECT ?, k.id FROM contacts k JOIN contact_lists l ON l.contact_id=k.id WHERE l.list=? AND ${ALLOWED}`, keep, c.list);
+      if (k.status === 'draft') run('INSERT OR IGNORE INTO contact_lists SELECT contact_id, ? FROM contact_lists WHERE list=? ORDER BY rowid', k.list, c.list);
+      else if (c.status === 'draft') run(`INSERT OR IGNORE INTO enrollments(campaign_id,contact_id) SELECT ?, k.id FROM contacts k JOIN contact_lists l ON l.contact_id=k.id WHERE l.list=? AND ${ALLOWED} ORDER BY l.rowid`, keep, c.list);
       for (const e of all('SELECT * FROM enrollments WHERE campaign_id=?', c.id)) {
         const same = get('SELECT * FROM enrollments WHERE campaign_id=? AND contact_id=?', keep, e.contact_id);
         if (!same) run('UPDATE enrollments SET campaign_id=? WHERE id=?', keep, e.id);
