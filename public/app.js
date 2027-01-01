@@ -314,7 +314,7 @@ const views = {
     const [r, cs] = await Promise.all([api('/contacts?' + new URLSearchParams(cust)), api('/campaigns')]), open = cs.filter(c => !c.ai_state && (c.status !== 'draft' || c.list) && (c.status !== 'done' || c.people)), pick = open.some(c => c.id == importTo) ? importTo : r.auto && open.some(c => c.status !== 'done') ? '' : 'new', pages = Math.max(1, Math.ceil(r.total / 50)), ck = r.check;
     return head('Customers', '<a class="button" href="/api/contacts/export" download>Export CSV</a>' + btn('openimport', 'Import customers', {}, 'primary')) + `<details class="card" id="importbox" ${r.total || cust.q || cust.status || cust.list ? '' : 'open'}><summary><strong>Import customers</strong></summary><form data-form="import" class="steps"><fieldset><legend><span>1</span>Who are they?</legend>
       <p class="soft">Choose an Excel (.xlsx) or CSV file with an <strong>email</strong> column. Name and company columns are used if you have them.</p>
-      <div class="grid"><label>Excel or CSV file<input type="file" name="file" accept=".csv,.txt,.tsv,.xlsx"></label><label>List name (optional)<input name="list" placeholder="December customers"></label></div>
+      <div class="grid"><label>Excel or CSV file<span class="pick"><input type="file" name="file" id="importfile" aria-label="Excel or CSV file" accept=".csv,.txt,.tsv,.xlsx"><button type="button" id="nofile" data-act="nofile" aria-label="Remove the file" title="Remove the file" hidden>✕</button></span></label><label>List name (optional)<input name="list" placeholder="December customers"></label></div>
       <label>Or paste emails, one per line<textarea name="text" rows="3" style="min-height:84px"></textarea></label></fieldset><fieldset><legend><span>2</span>What should they get?</legend>
       <label>Campaign<select name="to" id="importto" required>${pick === '' ? '<option value="">Choose one</option>' : ''}${opt('new', 'New campaign, the AI writes the emails', pick)}${open.map(c => opt(c.id, `Add to: ${campTitle(c)} (${people(c.people)}, ${campState(c)[0].toLowerCase()})`, pick)).join('')}${opt('none', 'No campaign, only save the customers', pick)}</select></label>
       <p class="soft" id="joinhint" ${Number(pick) ? '' : 'hidden'}>They get the same emails as everyone in that campaign. ${r.auto ? 'If it is not running, they wait until you start it.' : 'Nothing is sent to them until you approve, because auto-approve is off.'}</p>
@@ -461,6 +461,7 @@ const actions = {
   cancelev() { editing = remind = null; reload(); },
   async delev({ id }) { if (!await sure('Delete this date?')) return; await api(`/events/${id}/delete`, {}); editing = null; toast('Deleted.'); reload(); },
   remindme({ email }) { remind = email; editing = null; location.hash = 'calendar/' + addDays(dayAt(Date.now()), 1); },
+  nofile() { const f = $('#importfile'); f.value = ''; $('#nofile').hidden = true; f.focus(); },
   openimport() { const d = $('#importbox'); d.open = true; d.scrollIntoView({ block: 'start' }); $('[name=file]', d).focus(); },
   go: d => { location.hash = d.to; }, compose: () => { location.hash = 'compose'; },
   async logout() { await api('/logout', {}); gate(); },
@@ -592,6 +593,7 @@ document.addEventListener('change', e => {
   if ((x.id === 'rfrom' || x.id === 'rto') && isDay(x.value)) { const p = period(); p[x.id.slice(1)] = x.value; if (p.from <= p.to) { keep('range', p); say(showActivity()); } else toast('The first date must be before the last date.', true); }
   if (x.id === 'caljump' && isDay(x.value)) goDay(x.value);
   if (x.dataset.done) say(api(`/events/${x.dataset.done}/done`, { done: x.checked }).then(reload));
+  if (x.id === 'importfile') $('#nofile').hidden = !x.files.length;
   if (x.id === 'importto') { $('#goalbox').hidden = x.value !== 'new'; $('#joinhint').hidden = !Number(x.value); const a = $('#autobox'); if (a) a.hidden = x.value !== 'new'; $('#startbox').hidden = !(a && (Number(x.value) || x.value === 'new')); }
   if (x.dataset.pick) { picked[x.checked ? 'add' : 'delete'](Number(x.dataset.pick)); $('#pickbar').innerHTML = pickBar(); }
   if (e.target.id === 'ifilter') { inboxFilter = e.target.value; reload(); }
