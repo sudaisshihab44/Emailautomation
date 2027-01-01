@@ -131,23 +131,30 @@ api.get('/contacts', (req, res) => {
 api.post('/contacts/import', (req, res) => {
   if (!req.body.consent) throw new UserError('Please confirm these people are your customers or agreed to hear from you.');
   // The emails must reach only the people in this file, so each import that writes emails gets a list of its own.
-  const write = !!req.body.write, taken = n => get('SELECT 1 x FROM contact_lists WHERE list=? LIMIT 1', n) || get('SELECT 1 x FROM campaigns WHERE list=? LIMIT 1', n);
+  let write = !!req.body.write; const taken = n => get('SELECT 1 x FROM contact_lists WHERE list=? LIMIT 1', n) || get('SELECT 1 x FROM campaigns WHERE list=? LIMIT 1', n);
   const list = oneLine(req.body.list, 60), base = list.slice(0, 35) || 'Import';
   let own = list;
-  if (write && (!list || taken(list))) {
+  const ownList = () => {
+    if (list && !taken(list)) return;
     const day = new Date().toLocaleDateString(tz.inUSA() ? 'en-US' : 'en-GB', { day: 'numeric', month: 'short', year: 'numeric' });
     own = `${base}, ${day}`;
     for (let i = 2; taken(own); i++) own = `${base}, ${day} (${i})`;
-  }
+  };
+  if (write) ownList();
   const to = !write && req.body.add_to ? engine.openCampaign(Number(req.body.add_to)) : null; // checked before anything is imported
-  let r; try { r = importContacts(plain(req.body.text), [...new Set([list, own])]); }
+  let r; try { r = importContacts(req.body.file ? Buffer.from(plain(req.body.file), 'base64') : plain(req.body.text), [...new Set([list, own])]); }
   catch (e) { throw new UserError('Could not read that file: ' + e.message); }
-  if (!r.rows) throw new UserError('No rows found.');
+  if (!r.rows) throw new UserError('No emails found. Choose a file with an email column, or paste the emails.');
   const { ids } = r; delete r.ids;
   const now = req.body.start === 'now';
   if (write || to) setSetting('import_start', now ? 'now' : 'wait');
   r.auto_on = setting('auto_approve') === '1';
   if (to) r.joined = engine.addPeople(to.id, ids, Date.now(), now ? 0 : undefined, setting('auto_approve') !== '1');
+  // Everyone is in that campaign already and has its emails. With auto-approve off, new ones are drafted for the owner to approve, so an import never ends in nothing.
+  if (to && !r.auto_on && to.status !== 'draft' && !r.joined.added && r.joined.already && !ids.some(k => get("SELECT 1 x FROM enrollments WHERE campaign_id=? AND contact_id=? AND status='held'", to.id, k))) {
+    ownList(); for (const k of ids) run('INSERT OR IGNORE INTO contact_lists VALUES(?,?)', k, own);
+    write = r.again = true;
+  }
   if (write) {
     const goal = str(req.body.goal, 3000), who = `FROM contacts k JOIN contact_lists l ON l.contact_id=k.id WHERE l.list=? AND ${ALLOWED}`;
     setSetting('import_goal', goal);
@@ -314,7 +321,8 @@ api.get('/campaigns/:id/review', (req, res) => {
   const who = c.status === 'draft' ? [`FROM contacts k WHERE ${ALLOWED} AND (?='' OR k.id IN (SELECT contact_id FROM contact_lists WHERE list=?))`, c.list, c.list]
     : [`FROM contacts k JOIN enrollments e ON e.contact_id=k.id WHERE ${ALLOWED} AND e.status='${c.held && c.approved_at ? 'held' : 'active'}' AND e.campaign_id=?`, c.id];
   const steps = all('SELECT * FROM steps WHERE campaign_id=? ORDER BY position', c.id), people = all('SELECT k.* ' + who[0] + ' ORDER BY k.id LIMIT 3', ...who.slice(1));
-  res.json({ ...c, lastHeld: get("SELECT MAX(id) n FROM enrollments WHERE campaign_id=? AND status='held'", c.id).n, odd: steps.map(engine.oddWords).filter(Boolean), count: get('SELECT COUNT(*) n ' + who[0], ...who.slice(1)).n, unchecked: get("SELECT COUNT(*) n " + who[0] + " AND k.verify=''", ...who.slice(1)).n, steps,
+  const recent = c.approved_at && !c.held ? 0 : get(`SELECT COUNT(*) n ${who[0]} AND ${engine.RECENT}`, ...who.slice(1), c.id, Date.now() - 30 * 86400000).n;
+  res.json({ ...c, recent, lastHeld: get("SELECT MAX(id) n FROM enrollments WHERE campaign_id=? AND status='held'", c.id).n, odd: steps.map(engine.oddWords).filter(Boolean), count: get('SELECT COUNT(*) n ' + who[0], ...who.slice(1)).n, unchecked: get("SELECT COUNT(*) n " + who[0] + " AND k.verify=''", ...who.slice(1)).n, steps,
     samples: people.map(p => ({ to: p.email, emails: steps.map(s => ({ delay: s.delay_days, subject: render(s.subject, p), body: render(s.body, p) + engine.footer(p) })) })) });
 });
 api.post('/campaigns/:id/approve', (req, res) => { engine.approveCampaign(Number(req.params.id), number(req.body.version)); res.json({ ok: true }); });

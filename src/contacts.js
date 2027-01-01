@@ -1,6 +1,7 @@
 import { parse } from 'csv-parse/sync';
 import crypto from 'node:crypto';
 import { get, run, tx } from './db.js';
+import { readFile } from './sheet.js';
 
 const EMAIL = /^[^\s@<>",;:()]+@[^\s@<>",;:()]+\.[^\s@<>",;:().]{2,}$/;
 export const validEmail = e => e.length <= 254 && EMAIL.test(e);
@@ -17,12 +18,18 @@ export const isBlocked = email => !!get('SELECT 1 x FROM never_email WHERE patte
 export function checkFile(text) {
   if (/^(PK\x03\x04|%PDF|\xD0\xCF)/.test(text) || text.includes('\0')) throw new Error('it is not a plain CSV file. In Excel choose Save As, then CSV UTF-8.');
 }
-export function parseContacts(text) {
+function textRows(text) {
   checkFile(text);
   text = text.replace(/^\uFEFF/, '');
-  const first = text.split(/\r?\n/, 1)[0];
-  const delimiter = [',', ';', '\t'].sort((a, b) => first.split(b).length - first.split(a).length)[0];
-  const rows = parse(text, { delimiter, relax_column_count: true, relax_quotes: true, skip_empty_lines: true, trim: true });
+  const named = /^sep=(.)\r?\n/i.exec(text); // a first line that Excel uses to name the separator
+  if (named) text = text.slice(named[0].length);
+  const first = text.split(/\r\n|\r|\n/, 1)[0];
+  const delimiter = named?.[1] ?? [',', ';', '\t'].sort((a, b) => first.split(b).length - first.split(a).length)[0];
+  return parse(text, { delimiter, relax_column_count: true, relax_quotes: true, skip_empty_lines: true, trim: true });
+}
+/** Takes pasted text, or the bytes of an uploaded CSV or Excel file. */
+export function parseContacts(input) {
+  const data = Buffer.isBuffer(input) ? readFile(input) : input, rows = Array.isArray(data) ? data : textRows(data);
   if (!rows.length) return [];
   if (rows.length > 50001) throw new Error('it has more than 50,000 rows. Split it into smaller files.');
   if (rows.some(r => r.length > 100)) throw new Error('it has more than 100 columns.');
@@ -31,12 +38,14 @@ export function parseContacts(text) {
   const heads = hasHeader ? rows.shift().map(slug) : [];
   let col = heads.findIndex(h => ['email', 'e_mail', 'email_address', 'email_id', 'mail', 'emails'].includes(h));
   if (col < 0) col = heads.findIndex(h => h.includes('mail'));
+  const isMail = c => validEmail((c ?? '').toLowerCase());
+  if (col >= 0 && !rows.some(r => isMail(r[col]))) col = -1; // for example "Mailing address": look for the emails in every column instead
   const find = names => heads.findIndex(h => names.includes(h));
   const n = find(['name', 'full_name', 'customer_name', 'customer', 'contact_name']);
   const f = find(['first_name', 'firstname']), l = find(['last_name', 'lastname', 'surname']);
   const co = find(['company', 'company_name', 'business', 'organisation', 'organization']);
   return rows.map(r => {
-    const i = col >= 0 ? col : r.findIndex(c => validEmail(c.toLowerCase()));
+    const i = col >= 0 ? col : r.findIndex(isMail);
     const fields = {};
     heads.forEach((h, j) => { if (h && j !== i && r[j]) fields[h] = r[j]; });
     return { email: (r[i] ?? '').toLowerCase(), fields, company: r[co] ?? '',

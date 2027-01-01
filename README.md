@@ -11,7 +11,7 @@ Open http://localhost:4300 and choose a password. Emails only go out while the a
 
 ## First campaign
 
-1. **Customers**: import a CSV with an `email` column. `sample-customers.csv` has 4,000 made-up rows for practice.
+1. **Customers**: import an Excel (.xlsx) or CSV file with an `email` column. `sample-customers.csv` has 4,000 made-up rows for practice.
 2. **Campaigns**: write the email (or let AI write it), save, read the approval page, press **Approve**, then **Start**. Editing a campaign later needs a new approval. People you add to a campaign later also wait for your approval, unless auto-approve is on.
    **Calendar** shows what was sent, what is planned (the most each running campaign will send that day) and your own meetings and reminders. Reminders show on Today; they are not emailed to you.
 3. Stay in test mode and press **Simulate one day** to see what would happen.

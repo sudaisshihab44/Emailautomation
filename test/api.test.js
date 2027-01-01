@@ -105,3 +105,19 @@ test('import into an existing campaign, then combine', async () => {
   await imp('email\nj4@w.com', { list: 'J2' }); const two = (await call('/api/campaigns', { ...c, name: 'K', list: 'J2' })).j.id;
   assert.equal((await call('/api/campaigns/combine', { ids: [id, two], keep: id })).j.status, 'draft'); assert.equal((await call('/api/campaigns/' + id)).j.people, 3); assert.equal((await call('/api/campaigns/' + two)).s, 400);
 });
+test('with auto-approve off, importing someone who is already in the campaign still makes a draft', async () => {
+  const imp = (text, x) => call('/api/contacts/import', { text, consent: true, ...x }), get = async i => (await call('/api/campaigns/' + i)).j; await call('/api/auto', { on: false });
+  await imp('email\nk1@w.com', { list: 'K1' }); const id = (await call('/api/campaigns', { name: 'K', list: 'K1', daily_limit: 50, start_hour: 0, end_hour: 24, days: [0, 1, 2, 3, 4, 5, 6], steps: [{ subject: 'Hi', body: 'B' }, { body: 'C', delay_days: 3 }] })).j.id;
+  await call(`/api/campaigns/${id}/approve`, { version: (await get(id)).version }); await call(`/api/campaigns/${id}/start`, {});
+  const r = (await imp('email\nk1@w.com', { add_to: id })).j; assert.deepEqual([r.again, r.joined.added, r.joined.already], [true, 0, 1]);
+  const d = await get(r.campaign); assert.deepEqual([d.status, d.approved_at, d.people, d.only], ['draft', null, 1, 'k1@w.com']); assert.equal((await get(id)).status, 'running');
+  const n = (await imp('email\nk2@w.com', { add_to: id })).j; assert.deepEqual([n.campaign, n.joined.added], [undefined, 1]); assert.equal((await get(id)).held, 1);
+  assert.equal((await imp('email\nk2@w.com', { add_to: id })).j.campaign, undefined, 'it already waits for approval');
+  await call('/api/auto', { on: true }); assert.equal((await imp('email\nk1@w.com', { add_to: id })).j.campaign, undefined, 'with auto-approve on nobody is written to twice'); await call('/api/auto', { on: false });
+});
+test('an uploaded file arrives as bytes and is imported', async () => {
+  const up = file => call('/api/contacts/import', { file: Buffer.from(file).toString('base64'), consent: true });
+  assert.equal((await up('Email,Name\nfile-upload@example.com,Jo')).j.added, 1);
+  assert.match((await up('PK\u0003\u0004 not a workbook')).j.error, /damaged/);
+  assert.match((await up('\n\n')).j.error, /No emails found/);
+});

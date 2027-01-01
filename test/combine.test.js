@@ -58,3 +58,9 @@ test('with auto-approve off, added people get nothing until the owner approves t
   const p = mk('HP'), q = mk('HQ'); put(p, 'h@w.com', 0, 'held'); put(q, 'h@w.com', 0, 'held'); put(q, 'i@w.com', 0, 'held'); engine.combine([p, q], p); assert.deepEqual(inside(p), ['h 0 held', 'i 0 held'], 'combining is no approval');
   run('UPDATE campaigns SET approved_at=NULL WHERE id=?', p); assert.throws(() => engine.answerHeld(p, 1e9, true), /changed/);
 });
+test('with auto-approve off, someone emailed lately is held for the owner instead of dropped', () => {
+  run('DELETE FROM campaigns'); run('DELETE FROM messages'); const a = mk('RA', 'running'), b = mk('RB', 'running'); put(a, 'a@w.com', 1, 'active', at);
+  assert.equal(engine.addPeople(b, [id('a@w.com')], at, 0).busy, 1, 'never by itself'); assert.deepEqual(engine.addPeople(b, [id('a@w.com')], at, 0, true), { added: 1, already: 0, busy: 0, blocked: 0, status: 'running' }); assert.deepEqual(inside(b), ['a 0 held']);
+  assert.equal(get(`SELECT COUNT(*) n FROM contacts k JOIN enrollments e ON e.contact_id=k.id WHERE e.campaign_id=? AND ${engine.RECENT}`, b, b, at).n, 1, 'and the page warns');
+  run("UPDATE contacts SET status='unsubscribed' WHERE email='b@w.com'"); assert.equal(engine.addPeople(b, [id('b@w.com')], at, 0, true).blocked, 1, 'unsubscribed people stay out');
+});

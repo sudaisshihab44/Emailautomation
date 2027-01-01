@@ -260,6 +260,9 @@ export function startCampaign(id) {
 
 const AUTO_DELAY = 30 * 60000; // time for the owner to read or stop it
 const figures = t => (t.match(/\d[\d.,]*/g) || []).map(n => n.replace(/,/g, '').replace(/\.0*$/, ''));
+/** SQL: this person (k) is in another campaign, or got a campaign email lately. Its values: this campaign's id, and since when. */
+export const RECENT = `(EXISTS(SELECT 1 FROM enrollments x JOIN campaigns o ON o.id=x.campaign_id WHERE x.contact_id=k.id AND (x.status='held' OR (x.status='active' AND o.status IN ('running','paused'))) AND o.id<>?)
+    OR EXISTS(SELECT 1 FROM messages m JOIN threads t ON t.id=m.thread_id WHERE t.contact_id=k.id AND m.campaign_id IS NOT NULL AND m.status IN ${COUNTED} AND m.at>?))`;
 /** A reason to leave AI-written emails for the owner, or '' when they may go out unread. */
 function doubt(c) {
   const steps = all('SELECT subject,body FROM steps WHERE campaign_id=?', c.id), text = steps.map(s => s.subject + '\n' + s.body).join('\n');
@@ -273,8 +276,7 @@ function doubt(c) {
   if (claim) return `The emails say "${claim}", which is not in your product description.`;
   const who = `FROM contacts k JOIN contact_lists l ON l.contact_id=k.id WHERE l.list=? AND ${ALLOWED}`;
   if (!c.list) return 'It goes to all customers, not to one list.';
-  const again = get(`SELECT COUNT(*) n ${who} AND (EXISTS(SELECT 1 FROM enrollments e JOIN campaigns o ON o.id=e.campaign_id WHERE e.contact_id=k.id AND (e.status='held' OR (e.status='active' AND o.status IN ('running','paused'))) AND o.id<>?)
-    OR EXISTS(SELECT 1 FROM messages m JOIN threads t ON t.id=m.thread_id WHERE t.contact_id=k.id AND m.campaign_id IS NOT NULL AND m.status IN ${COUNTED} AND m.at>?))`, c.list, c.id, Date.now() - 30 * DAY).n;
+  const again = get(`SELECT COUNT(*) n ${who} AND ${RECENT}`, c.list, c.id, Date.now() - 30 * DAY).n;
   if (again) return `${again} of these people are already in another campaign, or got a campaign email in the last 30 days.`;
   const unchecked = get(`SELECT COUNT(*) n ${who} AND k.verify=''`, c.list).n;
   if (unchecked > 50) return `${unchecked} addresses have not been checked yet. Check them in Customers first.`;
@@ -331,7 +333,8 @@ export function addPeople(id, ids, now = Date.now(), wait = AUTO_DELAY, hold = f
       const p = get(`SELECT k.id, k.email, (${ALLOWED}) ok FROM contacts k WHERE k.id=?`, k);
       if (!p?.ok || (isLive() && FAKE.test(p.email))) { out.blocked++; continue; }
       if (c.status === 'draft' ? !c.list || get('SELECT 1 x FROM contact_lists WHERE contact_id=? AND list=?', k, c.list) : get('SELECT 1 x FROM enrollments WHERE campaign_id=? AND contact_id=?', id, k)) { out.already++; continue; }
-      if (get(`SELECT 1 x FROM enrollments e JOIN campaigns o ON o.id=e.campaign_id WHERE e.contact_id=? AND (e.status='held' OR (e.status='active' AND o.status IN ('running','paused')))
+      // With hold, the owner sees a warning and decides.
+      if (!hold && get(`SELECT 1 x FROM enrollments e JOIN campaigns o ON o.id=e.campaign_id WHERE e.contact_id=? AND (e.status='held' OR (e.status='active' AND o.status IN ('running','paused')))
         UNION SELECT 1 FROM messages m JOIN threads t ON t.id=m.thread_id WHERE t.contact_id=? AND m.campaign_id IS NOT NULL AND m.status IN ${COUNTED} AND m.at>?`, k, k, now - 30 * DAY)) { out.busy++; continue; }
       if (c.status === 'draft') run('INSERT INTO contact_lists VALUES(?,?)', k, c.list);
       else run('INSERT INTO enrollments(campaign_id,contact_id,due_at,status) VALUES(?,?,?,?)', id, k, hold || !wait ? 0 : now + wait, hold ? 'held' : 'active');
